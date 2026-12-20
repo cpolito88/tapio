@@ -50,7 +50,7 @@ from tapio.actor.system import ActorSystem
 from tapio.message import Message
 from tapio.settings import TapioSettings
 from tapio.testkit.leaks import assert_no_leaked_tasks, assert_no_leaked_threads
-from tapio.testkit.manual_time import ManualTime, ManualTimeLoop
+from tapio.testkit.manual_time import ManualTime, ManualTimeLoop, terminate_system
 from tapio.testkit.probe import TestProbe
 from tapio.testkit.settings import IsolatedTapioSettings
 from tapio.validation import MessageType
@@ -126,7 +126,7 @@ async def actor_system(tapio_settings: TapioSettings) -> AsyncIterator[ActorSyst
         try:
             yield system
         finally:
-            await system.terminate()
+            await terminate_system(system)
 
 
 @pytest.fixture

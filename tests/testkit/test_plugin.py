@@ -4,6 +4,7 @@ Nothing here imports them. They arrive through the `pytest11` entry point, so
 this file is also the test that the entry point is wired up.
 """
 
+import asyncio
 from datetime import timedelta
 
 import pytest
@@ -15,6 +16,7 @@ from tapio.testkit import (
     IsolatedClusterSettings,
     IsolatedRemoteSettings,
     IsolatedTapioSettings,
+    ManualTime,
 )
 
 
@@ -48,6 +50,25 @@ async def test_the_fixtures_arrive_with_no_conftest(actor_system, make_probe):
     hello.tell(Greet(whom="world", reply_to=probe.ref))
 
     await probe.expect_message(Greeted(whom="world"))
+
+
+async def test_the_system_fixture_tears_down_on_manual_time(
+    manual_time: ManualTime, actor_system: ActorSystem
+):
+    # The actor is still in its handler when the test ends, so shutdown has to
+    # wait out its deadline. On manual time the fixture moves the clock for
+    # that. Without it the loop stalls in teardown.
+    entered = asyncio.Event()
+
+    async def wedge(message: Greeted) -> Behavior[Greeted]:
+        entered.set()
+        await asyncio.sleep(3600)
+        return Behaviors.same()
+
+    actor_system.spawn(Behaviors.receive_message(wedge), "wedged").tell(
+        Greeted(whom="anyone")
+    )
+    await entered.wait()
 
 
 async def test_the_system_fixture_is_running_and_named(actor_system: ActorSystem):

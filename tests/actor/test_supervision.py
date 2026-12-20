@@ -23,8 +23,8 @@ from tapio.actor import (
 from tapio.actor.timers import TimerScheduler
 from tapio.errors import BehaviorTypeError
 from tapio.testkit import (
-    NO_MESSAGE_WINDOW,
     IsolatedTapioSettings,
+    ManualTime,
     assert_no_leaked_tasks,
 )
 from tests.failures import (
@@ -33,14 +33,13 @@ from tests.failures import (
     OtherError,
     eventually,
     recording,
-    well_inside,
 )
 from tests.internals import cell_of
 from tests.messages import Ping
 
 RESTART = SupervisorStrategy.restart()
 
-MIN_BACKOFF = timedelta(milliseconds=50)
+MIN_BACKOFF = timedelta(seconds=1)
 """The first wait the layered backoff test expects, named so it can assert it."""
 
 MAX_BACKOFF = timedelta(seconds=10)
@@ -240,16 +239,16 @@ async def test_the_restart_window_is_exhausted_and_the_actor_stops(
     assert seen[-1] == "PostStop"
 
 
-async def test_restarts_outside_the_window_do_not_count(system: ActorSystem):
+async def test_restarts_outside_the_window_do_not_count(
+    manual_time: ManualTime, system: ActorSystem
+):
     seen: list[str] = []
-    strategy = SupervisorStrategy.restart(
-        max_restarts=1, window=timedelta(seconds=0.05)
-    )
+    strategy = SupervisorStrategy.restart(max_restarts=1, window=timedelta(minutes=1))
 
     actor = system.spawn(recording(seen, strategy=strategy), name="worker")
     actor.tell(Job(fail=True))
     await eventually(lambda: seen.count("setup") == 2)
-    await asyncio.sleep(0.06)
+    await manual_time.advance(timedelta(hours=1))
     actor.tell(Job(fail=True))
     await eventually(lambda: seen.count("setup") == 3)
 
@@ -259,15 +258,12 @@ async def test_restarts_outside_the_window_do_not_count(system: ActorSystem):
 
 
 async def test_messages_arriving_during_backoff_are_buffered_not_dropped(
-    system: ActorSystem,
+    manual_time: ManualTime, system: ActorSystem
 ):
     seen: list[str] = []
+    backoff = timedelta(seconds=10)
     strategy = SupervisorStrategy.restart(
-        backoff=Backoff(
-            min_backoff=timedelta(seconds=0.05),
-            max_backoff=timedelta(seconds=0.05),
-            random_factor=0.0,
-        )
+        backoff=Backoff(min_backoff=backoff, max_backoff=backoff, random_factor=0.0)
     )
 
     actor = system.spawn(recording(seen, strategy=strategy), name="worker")
@@ -279,13 +275,14 @@ async def test_messages_arriving_during_backoff_are_buffered_not_dropped(
     # mailboxes.
     actor.tell(Job(item=1))
     actor.tell(Job(item=2))
-    assert "setup" not in seen[2:]
+    await manual_time.advance(backoff - timedelta(milliseconds=1))
+    assert seen == ["setup", "PreRestart"]
 
-    await eventually(lambda: "job 2" in seen)
+    await manual_time.advance(timedelta(milliseconds=1))
     assert seen == ["setup", "PreRestart", "setup", "job 1", "job 2"]
 
 
-async def test_a_stop_during_backoff_is_not_waited_out():
+async def test_a_stop_during_backoff_is_not_waited_out(manual_time: ManualTime):
     shutdown_timeout = timedelta(seconds=2)
     settings = IsolatedTapioSettings(shutdown_timeout=shutdown_timeout)
     seen: list[str] = []
@@ -298,22 +295,20 @@ async def test_a_stop_during_backoff_is_not_waited_out():
         )
     )
 
-    loop = asyncio.get_running_loop()
     with assert_no_leaked_tasks():
         system = ActorSystem("backing-off", settings)
         actor = system.spawn(recording(seen, strategy=strategy), name="worker")
         actor.tell(Job(fail=True))
         await eventually(lambda: "PreRestart" in seen)
 
-        started = loop.time()
-        await system.terminate()
-        elapsed = loop.time() - started
+        terminating = asyncio.create_task(system.terminate())
+        await manual_time.advance(timedelta(0))
+        assert terminating.done()
+        await terminating
 
     # A backing-off actor still reads its system lane, so shutdown does not
-    # wait out a window it has no interest in. The bound is the system's own
-    # shutdown deadline rather than a literal: past it the sweep would have
-    # cancelled the cell instead of letting it stop.
-    assert elapsed < shutdown_timeout.total_seconds()
+    # wait out a window it has no interest in. It takes no virtual time at
+    # all: neither the backoff nor the shutdown deadline had to pass.
     # `PreRestart` was the failed incarnation's last signal. A `PostStop` after
     # it would release the same resources a second time.
     assert seen == ["setup", "PreRestart"]
@@ -607,7 +602,7 @@ def layered(seen: list[str], strict: SupervisorStrategy) -> Behavior[Job]:
 
 
 async def test_one_strategys_restarts_do_not_spend_anothers_allowance(
-    system: ActorSystem,
+    manual_time: ManualTime, system: ActorSystem
 ):
     seen: list[str] = []
     strict = SupervisorStrategy.restart(max_restarts=3, window=timedelta(minutes=10))
@@ -624,16 +619,14 @@ async def test_one_strategys_restarts_do_not_spend_anothers_allowance(
     await eventually(lambda: seen.count("setup") == 5)
 
     actor.tell(Job(item=1))
-    # Proving a negative takes real time, and this is a wait spent even when
-    # the test passes. The TestKit's window is the stated one, rather than a
-    # literal chosen here: the case it catches is a stop that happens at once,
-    # which is the case that happens.
-    await asyncio.sleep(NO_MESSAGE_WINDOW.total_seconds())
+    # A wrongful stop would follow at once, and nothing here waits on time,
+    # so a settled loop is the proof that none is coming.
+    await manual_time.advance(timedelta(0))
     assert "PostStop" not in seen
 
 
 async def test_a_short_window_does_not_prune_another_strategys_restarts(
-    system: ActorSystem,
+    manual_time: ManualTime, system: ActorSystem
 ):
     seen: list[str] = []
     strict = SupervisorStrategy.restart(max_restarts=2, window=timedelta(minutes=10))
@@ -647,7 +640,7 @@ async def test_a_short_window_does_not_prune_another_strategys_restarts(
     # Long enough that those two are outside the other layer's 40ms window,
     # then a failure that layer governs. Pruning by the failure's own window
     # against a shared deque threw the strict timestamps away here.
-    await asyncio.sleep(0.06)
+    await manual_time.advance(timedelta(seconds=1))
     actor.tell(Job(item=-1))
     await eventually(lambda: seen.count("setup") == 4)
 
@@ -660,7 +653,7 @@ async def test_a_short_window_does_not_prune_another_strategys_restarts(
 
 
 async def test_a_backoff_counts_only_the_restarts_its_own_layer_made(
-    system: ActorSystem,
+    manual_time: ManualTime, system: ActorSystem
 ):
     seen: list[str] = []
     strict = SupervisorStrategy.restart(
@@ -678,28 +671,13 @@ async def test_a_backoff_counts_only_the_restarts_its_own_layer_made(
     await eventually(lambda: seen.count("setup") == 4)
 
     # The strict layer has restarted nothing yet, so its first backoff is the
-    # minimum. Counting every layer's restarts made the exponent 3 here, and
-    # this first wait eight times as long.
-    started = asyncio.get_running_loop().time()
+    # minimum, to the millisecond. Counting every layer's restarts made the
+    # exponent 3 here, and this first wait eight times as long.
     actor.tell(Job(fail=True))
-    await eventually(lambda: seen.count("setup") == 5, within=5.0)
-    waited = asyncio.get_running_loop().time() - started
-
-    # All this measures is that a wait happened rather than the restart going
-    # straight through, which takes microseconds. Half the minimum is the
-    # bound rather than the minimum itself: measured under a loaded machine
-    # the wait comes back between 50.5ms and 53ms for a 50ms backoff, so
-    # asserting the minimum exactly leaves half a millisecond of room and
-    # fails the day a loop returns from a sleep a fraction early.
-    #
-    # Which wait it was is not measured here at all. `RestartLog` and
-    # `Backoff.delay` decide that, and
-    # `test_restarts.py::test_one_layers_restarts_never_lengthen_anothers_wait`
-    # asserts the exact schedule against them, where no scheduler is
-    # involved. The 150ms window this replaces measured by stopwatch what
-    # that test now states.
-    assert waited > MIN_BACKOFF.total_seconds() / 2
-    assert waited < well_inside(MAX_BACKOFF)
+    await manual_time.advance(MIN_BACKOFF - timedelta(milliseconds=1))
+    assert seen.count("setup") == 4
+    await manual_time.advance(timedelta(milliseconds=1))
+    assert seen.count("setup") == 5
 
 
 def _failing_setup() -> Behavior[Ping]:

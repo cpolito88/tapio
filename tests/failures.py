@@ -15,6 +15,7 @@ from datetime import timedelta
 
 from tapio import Behavior, Behaviors, Message
 from tapio.actor import ActorContext, Signal, SupervisorStrategy
+from tapio.testkit import ManualTimeLoop
 
 
 class Job(Message):
@@ -88,6 +89,10 @@ async def eventually(
 ) -> None:
     """Wait until a predicate holds, rather than sleeping for a guessed time.
 
+    On a manual-time loop there is nothing to poll for. Time does not pass on
+    its own there, so once the loop has run everything it can, the predicate
+    either holds or never will. The check is made once, at that point.
+
     Args:
         predicate: Checked after every yield to the loop.
         within: How long to keep checking before giving up.
@@ -96,6 +101,13 @@ async def eventually(
     Raises:
         AssertionError: If the predicate never held.
     """
+    loop = asyncio.get_running_loop()
+    if isinstance(loop, ManualTimeLoop):
+        await loop.advance(0)
+        if not predicate():
+            msg = "condition does not hold once the loop has settled"
+            raise AssertionError(msg)
+        return
     try:
         async with asyncio.timeout(within):
             # Polling. An event would be better, but there is none to wait on:

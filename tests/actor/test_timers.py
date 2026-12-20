@@ -125,7 +125,7 @@ async def test_a_repeating_timer_keeps_firing(system: ActorSystem):
     assert scheduler_of(ref).is_active("t")
 
 
-async def test_a_fixed_rate_timer_catches_up_after_a_stall():
+async def test_a_fixed_rate_timer_catches_up_after_a_stall(manual_time: ManualTime):
     """Missed ticks are sent, not skipped, which is what makes it a rate.
 
     The slow handler is the stall. The schedule keeps advancing while the
@@ -154,10 +154,12 @@ async def test_a_fixed_rate_timer_catches_up_after_a_stall():
     async with ActorSystem("rate") as system:
         ref = system.spawn(Behaviors.with_timers(build), name="ticker")
         ref.tell(Start())
-        await released.wait()
+        await manual_time.advance(timedelta(milliseconds=50))
+        assert released.is_set()
         # The ticks the stall cost were not dropped: they were queued while it
-        # ran and arrive back to back once it is over.
-        await eventually(lambda: len(seen) >= 10)
+        # ran and arrive back to back once it is over. One every 2ms from 0 to
+        # 50ms inclusive is 26.
+        assert len(seen) == 26
 
 
 async def test_a_timer_is_cancelled_by_key(
@@ -299,7 +301,9 @@ async def test_stopping_cancels_the_timers(system: ActorSystem):
         await eventually(lambda: not scheduler_of(ref).keys)
 
 
-async def test_a_tick_that_does_not_fit_dead_letters(system: ActorSystem):
+async def test_a_tick_that_does_not_fit_dead_letters(
+    manual_time: ManualTime, system: ActorSystem
+):
     """A tick is an ordinary message, so it meets the mailbox like one.
 
     There is no sender to raise `MailboxFullError` into, the same situation a
@@ -329,8 +333,9 @@ async def test_a_tick_that_does_not_fit_dead_letters(system: ActorSystem):
         mailbox=MailboxConfig(capacity=1, on_overflow=OverflowStrategy.FAIL),
     )
 
-    await started.wait()
-    await eventually(lambda: any(isinstance(x.message, Tick) for x in letters))
+    await manual_time.advance(timedelta(milliseconds=5))
+    assert started.is_set()
+    assert any(isinstance(x.message, Tick) for x in letters)
 
     shed = next(x for x in letters if isinstance(x.message, Tick))
     assert shed.reason == DeadLetterReason.MAILBOX_FULL
@@ -470,7 +475,9 @@ class Other(Message):
     """A message the actors below do not declare."""
 
 
-async def test_a_timer_started_in_the_factory_is_type_checked():
+async def test_a_timer_started_in_the_factory_is_type_checked(
+    manual_time: ManualTime,
+):
     seen: list[Tick] = []
 
     async def record(message: Tick) -> Behavior[Tick]:
@@ -488,7 +495,7 @@ async def test_a_timer_started_in_the_factory_is_type_checked():
             with pytest.raises(MessageTypeError, match="deferred construction"):
                 system.spawn(Behaviors.with_timers(with_timers), name="timed")
 
-            await asyncio.sleep(0.05)
+            await manual_time.advance(timedelta(minutes=1))
             assert seen == []
 
 

@@ -17,7 +17,7 @@ from tapio import (
     TapioSettings,
 )
 from tapio.actor import ActorContext, SupervisorStrategy
-from tapio.testkit import IsolatedTapioSettings, assert_no_leaked_tasks
+from tapio.testkit import IsolatedTapioSettings, ManualTime, assert_no_leaked_tasks
 from tests.failures import BoomError, eventually, well_inside
 from tests.messages import Increment
 
@@ -166,9 +166,9 @@ async def test_spawning_from_a_handler_during_shutdown_raises(system: ActorSyste
 
 
 async def test_a_wedged_actor_is_cancelled_at_the_deadline(
-    caplog: pytest.LogCaptureFixture,
+    manual_time: ManualTime, caplog: pytest.LogCaptureFixture
 ):
-    shutdown_timeout = timedelta(seconds=0.2)
+    shutdown_timeout = timedelta(seconds=10)
     settings = TapioSettings(shutdown_timeout=shutdown_timeout)
     depth = 5
     blocked: list[int] = []
@@ -180,7 +180,7 @@ async def test_a_wedged_actor_is_cancelled_at_the_deadline(
 
             async def on_message(message: Increment) -> Behavior[Increment]:
                 blocked.append(remaining)
-                await asyncio.sleep(30)
+                await asyncio.sleep(3600)
                 return Behaviors.same()
 
             # Block every actor in the chain, not just the top one, so the
@@ -191,26 +191,28 @@ async def test_a_wedged_actor_is_cancelled_at_the_deadline(
 
         return Behaviors.setup(build)
 
-    loop = asyncio.get_running_loop()
     with assert_no_leaked_tasks():
         system = ActorSystem("wedged", settings)
         root = system.spawn(wedged(depth), name="chain")
         await eventually(lambda: len(blocked) == depth + 1)
 
-        started = loop.time()
         with caplog.at_level(logging.WARNING, logger="tapio.actor"):
-            await system.terminate()
-        elapsed = loop.time() - started
+            terminating = asyncio.create_task(system.terminate())
+            await manual_time.advance(shutdown_timeout - timedelta(milliseconds=1))
+            assert not terminating.done()
+            await manual_time.advance(timedelta(milliseconds=1))
+            assert terminating.done()
+            await terminating
 
-    # One deadline for the tree, not one per cell. Depth must not multiply it,
-    # so the bound is the deadline times the depth: a per-cell deadline would
-    # reach it and a shared one cannot.
-    assert elapsed < depth * shutdown_timeout.total_seconds()
+    # One deadline for the tree, not one per cell. The whole chain is
+    # cancelled at the one shared deadline, so depth adds nothing to it.
     assert "did not stop within the shutdown deadline" in caplog.text
     assert str(root.path) in caplog.text
 
 
-async def test_terminate_finishes_when_a_restart_cancels_the_same_wedged_child():
+async def test_terminate_finishes_when_a_restart_cancels_the_same_wedged_child(
+    manual_time: ManualTime,
+):
     # Two stoppers on one child: the parent's restart, against its own
     # deadline, and the system drain, against a later one. The restart cancels
     # the child first. That cancellation is not the drain's, and it used to end
@@ -233,7 +235,8 @@ async def test_terminate_finishes_when_a_restart_cancels_the_same_wedged_child()
 
         return Behaviors.receive_message(on_message)
 
-    settings = IsolatedTapioSettings(shutdown_timeout=timedelta(milliseconds=300))
+    shutdown_timeout = timedelta(seconds=10)
+    settings = IsolatedTapioSettings(shutdown_timeout=shutdown_timeout)
     with assert_no_leaked_tasks():
         system = ActorSystem("two-stoppers", settings)
         ref = system.spawn(
@@ -244,17 +247,19 @@ async def test_terminate_finishes_when_a_restart_cancels_the_same_wedged_child()
         )
         await wedged.wait()
         ref.tell(Increment())
-        # A clock reading, not a synchronisation: the drain's deadline has to
-        # fall after the restart's, so the restart is the one that cancels.
-        await asyncio.sleep(0.1)
+        # The drain's deadline has to fall after the restart's, so the restart
+        # is the one that cancels.
+        await manual_time.advance(timedelta(seconds=1))
 
-        async with asyncio.timeout(3.0):
-            await system.terminate()
-            await system.when_terminated()
+        terminating = asyncio.create_task(system.terminate())
+        await manual_time.advance(shutdown_timeout)
+        assert terminating.done()
+        await terminating
+        await system.when_terminated()
 
 
 async def test_a_cancelled_handlers_slow_cleanup_does_not_hold_terminate(
-    caplog: pytest.LogCaptureFixture,
+    manual_time: ManualTime, caplog: pytest.LogCaptureFixture
 ):
     # Cancelling a handler runs its `finally`, which can await for as long as
     # it likes. Shutdown gives that a bounded grace past the deadline and then
@@ -275,7 +280,8 @@ async def test_a_cancelled_handlers_slow_cleanup_does_not_hold_terminate(
                 cleaned_up.set()
         return Behaviors.same()
 
-    loop = asyncio.get_running_loop()
+    # How long shutdown waits for a cancelled handler past the deadline.
+    grace = timedelta(seconds=1)
     with assert_no_leaked_tasks():
         system = ActorSystem(
             "slow-cleanup", IsolatedTapioSettings(shutdown_timeout=shutdown_timeout)
@@ -285,19 +291,17 @@ async def test_a_cancelled_handlers_slow_cleanup_does_not_hold_terminate(
         )
         await entered.wait()
 
-        started = loop.time()
         with caplog.at_level(logging.WARNING, logger="tapio.actor"):
-            async with asyncio.timeout(5.0):
-                await system.terminate()
-        elapsed = loop.time() - started
+            terminating = asyncio.create_task(system.terminate())
+            await manual_time.advance(shutdown_timeout + grace)
+            assert terminating.done()
+            await terminating
 
         # The abandoned task is still the cell's and still cancelled, so it
         # ends one way or the other once nothing holds it.
         release.set()
-        async with asyncio.timeout(2.0):
-            await cleaned_up.wait()
+        await eventually(cleaned_up.is_set)
 
-    assert elapsed < shutdown_timeout.total_seconds() + 1.0 + 0.5
     assert "abandoned" in caplog.text
 
 
@@ -312,13 +316,16 @@ async def test_terminate_is_idempotent_and_reported():
     assert repr(system) == "ActorSystem('twice', terminating)"
 
 
-async def test_a_cancelled_terminate_does_not_wedge_the_system():
+async def test_a_cancelled_terminate_does_not_wedge_the_system(
+    manual_time: ManualTime,
+):
     # __aexit__ calls terminate(), and a process being shut down is exactly
     # when the enclosing task gets cancelled: a second SIGINT, a supervising
     # TaskGroup unwinding, a timeout around the drain. The shutdown the caller
     # asked for must still finish, because the drain is the system's task and
     # not the caller's.
-    settings = TapioSettings(shutdown_timeout=timedelta(seconds=0.2))
+    shutdown_timeout = timedelta(seconds=10)
+    settings = TapioSettings(shutdown_timeout=shutdown_timeout)
 
     inside = asyncio.Event()
 
@@ -344,9 +351,10 @@ async def test_a_cancelled_terminate_does_not_wedge_the_system():
         with pytest.raises(asyncio.CancelledError):
             await shutting
 
-        # The drain the caller abandoned still runs to completion.
-        async with asyncio.timeout(15):
-            await system.when_terminated()
+        # The drain the caller abandoned still runs to completion, at the
+        # deadline it set for itself.
+        await manual_time.advance(shutdown_timeout)
+        await system.when_terminated()
         assert system.is_terminating
 
 

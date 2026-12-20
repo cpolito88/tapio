@@ -34,7 +34,12 @@ from tapio.testkit.behavior import (
     deprecated_spawned,
 )
 from tapio.testkit.leaks import assert_no_leaked_tasks, assert_no_leaked_threads
-from tapio.testkit.manual_time import ManualTime, ManualTimeLoop, TimeStalledError
+from tapio.testkit.manual_time import (
+    ManualTime,
+    ManualTimeLoop,
+    TimeStalledError,
+    terminate_system,
+)
 from tapio.testkit.probe import DEFAULT_TIMEOUT, NO_MESSAGE_WINDOW, TestProbe
 from tapio.testkit.remote import (
     LinkFaults,
@@ -75,6 +80,7 @@ __all__ = [
     "assert_no_leaked_threads",
     "drop_links",
     "link_faults",
+    "terminate_system",
     "two_nodes",
 ]
 

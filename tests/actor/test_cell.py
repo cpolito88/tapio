@@ -8,6 +8,7 @@ still hears about a death it was watching.
 
 import asyncio
 import logging
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -15,7 +16,8 @@ import pytest
 from tapio import ActorSystem, Behavior, Behaviors, Message
 from tapio.actor import ActorContext, ActorRef, Signal
 from tapio.errors import BehaviorTypeError, MessageTypeError
-from tapio.testkit import assert_no_leaked_tasks
+from tapio.testkit import ManualTime, assert_no_leaked_tasks
+from tapio.testkit.manual_time import terminate_system
 from tests.failures import eventually
 from tests.internals import cell_of
 from tests.messages import Ping
@@ -133,7 +135,7 @@ def _stuck(entered: asyncio.Event, unwinding: asyncio.Event) -> Behavior[Hold]:
 
 
 async def test_a_cancelled_shutdown_sweep_stops_rather_than_carrying_on(
-    caplog: pytest.LogCaptureFixture,
+    manual_time: ManualTime, caplog: pytest.LogCaptureFixture
 ):
     # Nothing public cancels a caller of `ActorCell.stop`: `terminate` shields
     # the drain, and the drain is a task the system owns. That is what keeps
@@ -167,7 +169,9 @@ async def test_a_cancelled_shutdown_sweep_stops_rather_than_carrying_on(
 
             assert "did not stop within the shutdown deadline" not in caplog.text
         finally:
-            await system.terminate()
+            # The actor never finishes unwinding, so shutdown waits out its
+            # deadline. On manual time that costs no real time.
+            await terminate_system(system)
 
 
 async def _ignore(message: Ping) -> Behavior[Ping]:
@@ -248,7 +252,7 @@ class Other(Message):
     """A message the actors below do not declare."""
 
 
-async def test_a_self_send_during_setup_is_type_checked():
+async def test_a_self_send_during_setup_is_type_checked(manual_time: ManualTime):
     seen: list[int] = []
 
     async def record(message: Ping) -> Behavior[Ping]:
@@ -264,7 +268,7 @@ async def test_a_self_send_during_setup_is_type_checked():
             with pytest.raises(MessageTypeError, match="deferred construction"):
                 system.spawn(Behaviors.setup(build), name="actor")
 
-            await asyncio.sleep(0.01)
+            await manual_time.advance(timedelta(0))
             assert seen == []
 
 

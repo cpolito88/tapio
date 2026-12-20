@@ -30,6 +30,7 @@ from tapio.testkit import (
     IsolatedTapioSettings,
     assert_no_leaked_tasks,
 )
+from tapio.testkit.manual_time import terminate_system
 from tapio.testkit.plugin import LoopFactory, loop_factories
 from tapio.validation import MessageType
 from tests.messages import Greeted
@@ -193,7 +194,7 @@ async def running_system(settings: TapioSettings) -> AsyncIterator[ActorSystem]:
         try:
             yield running
         finally:
-            await running.terminate()
+            await terminate_system(running)
 
 
 @dataclass(frozen=True, slots=True)

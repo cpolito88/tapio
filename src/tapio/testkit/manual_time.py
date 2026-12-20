@@ -37,7 +37,9 @@ Three limits follow from a clock that only the test moves:
   timeout, the loop raises
   [TimeStalledError][tapio.testkit.manual_time.TimeStalledError] instead of
   hanging. That usually means the test awaited something that only a timer
-  could finish, such as an `ask`, without advancing the clock.
+  could finish, such as an `ask`, directly. Await it through
+  [ManualTime.advance_until][tapio.testkit.manual_time.ManualTime.advance_until]
+  instead.
 - Work in another thread is not waited for. `advance` returns once the loop
   has nothing left to run at the new time, and a thread may still be busy.
 - Real sockets do not follow the virtual clock, so remoting tests keep real
@@ -45,6 +47,7 @@ Three limits follow from a clock that only the test moves:
 """
 
 import asyncio
+import contextlib
 import heapq
 import itertools
 import selectors
@@ -52,6 +55,8 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, TypeVar
+
+from tapio.actor.system import ActorSystem
 
 if TYPE_CHECKING:
     from _typeshed import FileDescriptorLike
@@ -62,6 +67,7 @@ __all__ = [
     "ManualTimeLoop",
     "RealTimer",
     "TimeStalledError",
+    "terminate_system",
     "within_real_time",
 ]
 
@@ -73,6 +79,13 @@ DEFAULT_STALL_TIMEOUT = timedelta(seconds=10)
 Long enough for a slow thread or a loopback handshake to finish. Short enough
 that a test which forgot to advance the clock fails while you still remember
 writing it.
+"""
+
+_TEARDOWN_MARGIN = timedelta(seconds=5)
+"""How far past its shutdown deadline a system may take to terminate.
+
+A handler cancelled at the deadline gets a grace period after it. The margin
+covers that, so a teardown reports the shutdown finishing, not a timeout.
 """
 
 _SelectResult = list[tuple[selectors.SelectorKey, int]]
@@ -175,6 +188,7 @@ class ManualTimeLoop(asyncio.SelectorEventLoop):
         # clock.
         self._now = 0.0
         self._target: float | None = None
+        self._until: asyncio.Future[Any] | None = None
         self._arrived: asyncio.Future[None] | None = None
         self._real: list[tuple[float, int, RealTimer]] = []
         self._order = itertools.count()
@@ -230,18 +244,66 @@ class ManualTimeLoop(asyncio.SelectorEventLoop):
             ValueError: If `seconds` is negative. Time does not go back.
             RuntimeError: If another `advance` on this loop has not returned.
         """
+        self._check_advance(seconds)
+        await self._move_clock(self._now + seconds, until=None)
+
+    async def advance_until(self, awaitable: Awaitable[T], limit: float) -> T:
+        """Move the virtual clock forward until something finishes.
+
+        The clock moves the way `advance` moves it, one due callback at a
+        time, and stops as soon as the awaitable is done. This is how a test
+        waits for something that only the passing of time can finish, such
+        as an `ask` that is meant to time out, or a shutdown that has to wait
+        out its deadline.
+
+        Args:
+            awaitable: What to wait for.
+            limit: The most virtual time to let pass, in seconds.
+
+        Returns:
+            The awaitable's result.
+
+        Raises:
+            TimeoutError: If `limit` passed first. The awaitable is cancelled.
+            ValueError: If `limit` is negative.
+            RuntimeError: If another advance on this loop has not returned.
+        """
+        self._check_advance(limit)
+        task = asyncio.ensure_future(awaitable)
+        try:
+            await self._move_clock(self._now + limit, until=task)
+        except BaseException:
+            task.cancel()
+            raise
+        if task.done():
+            return task.result()
+        task.cancel()
+        # Waited for, so the cancelled task has unwound and is not left
+        # behind for a leak check to find.
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        msg = f"not finished within {limit:g}s of virtual time"
+        raise TimeoutError(msg)
+
+    def _check_advance(self, seconds: float) -> None:
         if seconds < 0:
             msg = f"cannot advance by a negative amount, got {seconds}s"
             raise ValueError(msg)
         if self._arrived is not None:
             msg = "an advance is already in progress on this loop"
             raise RuntimeError(msg)
-        self._target = self._now + seconds
+
+    async def _move_clock(
+        self, target: float, *, until: asyncio.Future[Any] | None
+    ) -> None:
+        self._target = target
+        self._until = until
         self._arrived = self.create_future()
         try:
             await self._arrived
         finally:
             self._target = None
+            self._until = None
             self._arrived = None
 
     def _on_select(
@@ -266,7 +328,11 @@ class ManualTimeLoop(asyncio.SelectorEventLoop):
 
     def _step_towards(self, target: float, timeout: float | None) -> None:
         """Take one step of an advance, from an idle loop."""
-        if timeout is not None and self._now + timeout <= target:
+        if self._until is not None and self._until.done():
+            # Checked from an idle loop, so whatever the awaitable's result
+            # set off has run too.
+            self._arrive()
+        elif timeout is not None and self._now + timeout <= target:
             # Straight to the next timer. The loop fires it after this select
             # returns, then runs whatever that leads to, and comes back idle.
             self._now += timeout
@@ -276,9 +342,12 @@ class ManualTimeLoop(asyncio.SelectorEventLoop):
             # before the advance is reported done.
             self._now = target
         elif timeout is None or timeout > _RESOLUTION:
-            arrived = self._arrived
-            if arrived is not None and not arrived.done():
-                arrived.set_result(None)
+            self._arrive()
+
+    def _arrive(self) -> None:
+        arrived = self._arrived
+        if arrived is not None and not arrived.done():
+            arrived.set_result(None)
 
     def _wait_in_real_time(self, selector: selectors.BaseSelector) -> _SelectResult:
         """Block on I/O until the next real deadline, or give up on a stall."""
@@ -362,6 +431,30 @@ class ManualTime:
         """
         await self._loop.advance(by.total_seconds())
 
+    async def advance_until(self, awaitable: Awaitable[T], *, limit: timedelta) -> T:
+        """Let virtual time pass until something finishes.
+
+        ```python
+        with pytest.raises(AskTimeoutError):
+            await manual_time.advance_until(
+                ref.ask(make, expect=Reply), limit=timedelta(minutes=1)
+            )
+        ```
+
+        Args:
+            awaitable: What to wait for.
+            limit: The most virtual time to let pass.
+
+        Returns:
+            The awaitable's result.
+
+        Raises:
+            TimeoutError: If `limit` passed first. The awaitable is cancelled.
+            ValueError: If `limit` is negative.
+            RuntimeError: If another advance has not returned yet.
+        """
+        return await self._loop.advance_until(awaitable, limit.total_seconds())
+
     def __repr__(self) -> str:
         """Render the virtual time elapsed so far."""
         return f"ManualTime(elapsed={self.elapsed})"
@@ -408,3 +501,28 @@ async def within_real_time(awaitable: Awaitable[T], timeout: timedelta) -> T:  #
         raise
     finally:
         timer.cancel()
+
+
+async def terminate_system(system: ActorSystem) -> None:
+    """Terminate a system, letting its deadlines pass if time is manual.
+
+    On an ordinary loop this is `system.terminate()`. On a manual-time loop,
+    an actor still in a handler holds shutdown until a deadline passes, and a
+    deadline passes only when something moves the clock. A teardown is a
+    place where that is safe: the test is over, and nothing it asserted
+    depends on how long the shutdown takes. The fixtures use this for that
+    reason.
+
+    Args:
+        system: The system to terminate.
+
+    Raises:
+        TimeoutError: If, on manual time, the shutdown did not finish within
+            the system's shutdown timeout plus a margin.
+    """
+    loop = asyncio.get_running_loop()
+    if not isinstance(loop, ManualTimeLoop):
+        await system.terminate()
+        return
+    limit = system.settings.shutdown_timeout + _TEARDOWN_MARGIN
+    await loop.advance_until(system.terminate(), limit.total_seconds())

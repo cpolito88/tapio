@@ -1,11 +1,13 @@
 """Tests for death watch: how one actor learns that another has stopped."""
 
 import asyncio
+from datetime import timedelta
 
 import pytest
 
 from tapio import ActorRef, ActorSystem, Behavior, Behaviors, WatchError
 from tapio.actor import ActorContext, ActorPath, Signal
+from tapio.testkit import ManualTime
 from tests.failures import Job, eventually, recording
 from tests.internals import cell_of
 
@@ -63,7 +65,9 @@ async def test_a_failure_is_a_stop_like_any_other(system: ActorSystem):
     await eventually(lambda: seen == ["Terminated"])
 
 
-async def test_watching_twice_still_fires_once(system: ActorSystem):
+async def test_watching_twice_still_fires_once(
+    manual_time: ManualTime, system: ActorSystem
+):
     seen: list[str] = []
 
     target = system.spawn(recording([]), name="target")
@@ -84,8 +88,7 @@ async def test_watching_twice_still_fires_once(system: ActorSystem):
 
     system.spawn(Behaviors.setup(build), name="watcher")
     target.tell(Job(item=-1))
-    await eventually(lambda: seen == ["Terminated"])
-    await asyncio.sleep(0.01)
+    await manual_time.advance(timedelta(0))
 
     assert seen == ["Terminated"]
 
@@ -214,7 +217,7 @@ async def test_a_signal_overtakes_a_deep_user_backlog(system: ActorSystem):
 
 @pytest.mark.parametrize("stop_target_first", [True, False])
 async def test_the_watcher_hears_once_however_the_race_goes(
-    system: ActorSystem, stop_target_first: bool
+    manual_time: ManualTime, system: ActorSystem, stop_target_first: bool
 ):
     seen: list[str] = []
 
@@ -227,6 +230,5 @@ async def test_the_watcher_hears_once_however_the_race_goes(
     if not stop_target_first:
         target.tell(Job(item=-1))
 
-    await eventually(lambda: seen == ["Terminated"])
-    await asyncio.sleep(0.01)
+    await manual_time.advance(timedelta(0))
     assert seen == ["Terminated"]
