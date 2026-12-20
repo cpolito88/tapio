@@ -76,6 +76,14 @@ watches are recorded as effects:
 --8<-- "tests/docs/test_testing_page.py:effects"
 ```
 
+What a behavior tells `ctx.receptionist` is recorded too, in
+`receptionist_inbox`, so a test can check that a behavior registers itself
+without a system to register in:
+
+```python
+--8<-- "tests/docs/test_testing_page.py:receptionist"
+```
+
 Two things the kit deliberately does not do. It does not supervise, so a
 handler that raises raises into the test, where a unit test wants it. And it
 cannot provide timers, a stash, the replay from `unstash_all`, or a resolved

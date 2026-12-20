@@ -36,6 +36,7 @@ RUNNABLE: dict[str, str] = {
     "rate_limiter": "A rate limiter",
     "dead_letters": "Dead letters",
     "death_watch": "Watching for a stop",
+    "receptionist": "Finding actors by service",
     "supervision_backoff": "Restart with backoff",
     "escalation": "Escalating a failure",
     "chat_sessions": "One actor per user",

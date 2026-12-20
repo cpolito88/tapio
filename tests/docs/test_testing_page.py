@@ -14,6 +14,8 @@ from tapio import (
     DeadLetter,
     DeadLetterReason,
     Message,
+    Receptionist,
+    ServiceKey,
     TimerScheduler,
 )
 from tapio.actor import ActorContext, ActorRef
@@ -242,6 +244,29 @@ async def test_what_the_supervisor_started():
 
 
 # --8<-- [end:effects]
+
+
+GREETERS = ServiceKey("greeters", Greet)
+
+
+def registering_greeter() -> Behavior[Greet]:
+    """A greeter that registers itself with the receptionist when it starts."""
+
+    def build(ctx: ActorContext[Greet]) -> Behavior[Greet]:
+        ctx.receptionist.tell(Receptionist.register(GREETERS, ctx.self_ref))
+        return greeter_behavior()
+
+    return Behaviors.setup(build)
+
+
+# --8<-- [start:receptionist]
+def test_the_greeter_registers_itself():
+    kit: BehaviorTestKit[Greet] = BehaviorTestKit(registering_greeter())
+
+    assert kit.receptionist_inbox == [Receptionist.register(GREETERS, kit.self_ref)]
+
+
+# --8<-- [end:receptionist]
 
 
 # --8<-- [start:leaks]

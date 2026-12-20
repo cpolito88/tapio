@@ -22,6 +22,11 @@ from tapio.actor.dead_letters import DeadLetterOffice, DeadLetterReason, DeadLet
 from tapio.actor.events import EventStream
 from tapio.actor.mailbox import MailboxConfig
 from tapio.actor.path import ActorPath
+from tapio.actor.receptionist import (
+    RECEPTIONIST_NAME,
+    ReceptionistCommand,
+    receptionist,
+)
 from tapio.actor.ref import ActorRef
 from tapio.dispatch.blocking import BlockingPool
 from tapio.dispatch.dispatcher import Dispatcher
@@ -243,6 +248,13 @@ class ActorSystem:
 
         self._user: ActorCell[_GuardianMessage] = self._guardian_cell("user")
         self._system: ActorCell[_GuardianMessage] = self._guardian_cell("system")
+        # Spawned with the tree rather than on first use, so it is there to be
+        # found under the same path on every node, whether or not anything on
+        # this one has registered yet.
+        self._receptionist: ActorRef[ReceptionistCommand] = self._system.spawn(
+            receptionist(uid=self._uid), RECEPTIONIST_NAME
+        )
+        self._runtime.receptionist = self._receptionist
         self._remote: RemoteEndpoint | None = None
         if self._listener is not None:
             self._remote = self._start_remoting(self._listener)
@@ -380,6 +392,20 @@ class ActorSystem:
         its actor is a leak.
         """
         return self._refs
+
+    @property
+    def receptionist(self) -> ActorRef[ReceptionistCommand]:
+        """Where actors register the services they offer, and find each other.
+
+        ```python
+        system.receptionist.tell(Receptionist.register(PRICING, pricing))
+        ```
+
+        The same actor `ctx.receptionist` hands out inside an actor. It runs
+        under `/system`, so it outlives the application actors that use it.
+        See [tapio.actor.receptionist][] for what it accepts.
+        """
+        return self._receptionist
 
     @property
     def is_terminating(self) -> bool:

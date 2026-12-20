@@ -311,6 +311,14 @@ class ClusterSettings(BaseSettings):
     it above the few gossip rounds a real partition takes to be seen the same
     way across a side."""
 
+    receptionist_sync_interval: timedelta = timedelta(seconds=5)
+    """How often this node sends its receptionist registrations to every member.
+
+    A node also sends them the moment they change, and to a member the moment
+    it joins, so this is not how fast a change spreads. It is how long a change
+    lost with a link can stay lost: a send is at-most-once, and the next full
+    set repairs whatever the last one missed."""
+
     join_timeout: timedelta = timedelta(seconds=30)
     """How long `join_seed_nodes` waits to see this node reach `Up`."""
 

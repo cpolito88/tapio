@@ -47,6 +47,7 @@ picks, so they need no orchestration and no second machine.
 | `state_machine` | behavior-switching as a protocol FSM |
 | `rate_limiter` | token bucket in one actor, the mailbox as mutex |
 | `stash_on_startup` | stashing traffic during startup, then unstashing |
+| `receptionist` | registering under a `ServiceKey`, subscribing to a listing, and a stopped provider dropping out of it |
 | `blocking_offload` | `ctx.run_blocking`, and the damage a blocking call does to every other actor, counted |
 
 ### Tier 4: Realistic composition

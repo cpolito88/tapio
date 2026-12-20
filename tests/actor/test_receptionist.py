@@ -1,0 +1,459 @@
+"""The receptionist: registering, finding and subscribing by service key."""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any, cast
+
+import pytest
+
+from tapio import (
+    ActorRef,
+    ActorSystem,
+    Behavior,
+    Behaviors,
+    DeadLetter,
+    Deregistered,
+    Listing,
+    Message,
+    MessageTypeError,
+    Receptionist,
+    Registered,
+    ServiceKey,
+)
+from tapio.actor import ActorContext
+from tapio.actor.receptionist import PeerJoined, PeerLeft, ReceptionistEntries
+from tapio.testkit import (
+    IsolatedRemoteSettings,
+    IsolatedTapioSettings,
+    TestProbe,
+    assert_no_leaked_tasks,
+)
+from tests.failures import eventually
+from tests.internals import cell_of
+
+
+class Quote(Message):
+    """What a pricing provider accepts. A negative amount stops it."""
+
+    amount: int = 0
+
+
+class Refund(Message):
+    """What a provider of another service accepts."""
+
+
+PRICING = ServiceKey("pricing", Quote)
+
+
+def provider() -> Behavior[Quote]:
+    """A provider that stops when it is sent a negative quote."""
+
+    async def on_message(message: Quote) -> Behavior[Quote]:
+        if message.amount < 0:
+            return Behaviors.stopped()
+        return Behaviors.same()
+
+    return Behaviors.receive_message(on_message, msg_type=Quote)
+
+
+def refunds() -> Behavior[Refund]:
+    """A provider of refunds, which does nothing."""
+
+    async def on_message(message: Refund) -> Behavior[Refund]:
+        return Behaviors.same()
+
+    return Behaviors.receive_message(on_message, msg_type=Refund)
+
+
+async def register(
+    system: ActorSystem, key: ServiceKey[Any], ref: ActorRef[Any]
+) -> None:
+    """Register a provider and wait until the receptionist has listed it."""
+    await system.receptionist.ask(
+        lambda reply_to: Receptionist.register(key, ref, reply_to), expect=Registered
+    )
+
+
+async def find(system: ActorSystem, key: ServiceKey[Any]) -> frozenset[ActorRef[Any]]:
+    """Ask for the providers of a key."""
+    listing = await system.receptionist.ask(
+        lambda reply_to: Receptionist.find(key, reply_to), expect=Listing
+    )
+    return listing.instances(key)
+
+
+def test_a_key_is_its_name_and_its_message_type():
+    assert ServiceKey("pricing", Quote) == PRICING
+    assert hash(ServiceKey("pricing", Quote)) == hash(PRICING)
+    assert ServiceKey("pricing", Refund) != PRICING
+    assert ServiceKey("quotes", Quote) != PRICING
+    assert PRICING.name == "pricing"
+    assert PRICING.msg_type is Quote
+
+
+def test_a_union_keys_type_name_does_not_depend_on_its_order():
+    either: ServiceKey[Quote | Refund] = ServiceKey("either", Quote | Refund)
+    other: ServiceKey[Quote | Refund] = ServiceKey("either", Refund | Quote)
+
+    assert either == other
+    assert either.type_name == other.type_name
+    assert either.type_name == " | ".join(
+        sorted([f"{__name__}.Quote", f"{__name__}.Refund"])
+    )
+
+
+def test_a_key_refuses_an_empty_name_and_a_type_that_is_not_a_message():
+    with pytest.raises(ValueError, match="needs a name"):
+        ServiceKey("", Quote)
+    with pytest.raises(MessageTypeError):
+        ServiceKey("ints", cast(type[Message], int))
+
+
+async def test_a_registered_provider_is_found(system: ActorSystem):
+    quotes = system.spawn(provider(), "quotes")
+
+    await register(system, PRICING, quotes)
+
+    assert await find(system, PRICING) == {quotes}
+
+
+async def test_a_key_with_no_providers_is_found_empty(system: ActorSystem):
+    assert await find(system, PRICING) == frozenset()
+
+
+async def test_every_provider_of_a_key_is_listed(system: ActorSystem):
+    first = system.spawn(provider(), "first")
+    second = system.spawn(provider(), "second")
+
+    await register(system, PRICING, first)
+    await register(system, PRICING, second)
+
+    assert await find(system, PRICING) == {first, second}
+
+
+async def test_keys_that_share_a_name_list_different_providers(system: ActorSystem):
+    quotes = system.spawn(provider(), "quotes")
+    refund = system.spawn(refunds(), "refunds")
+    refund_pricing = ServiceKey("pricing", Refund)
+
+    await register(system, PRICING, quotes)
+    await register(system, refund_pricing, refund)
+
+    assert await find(system, PRICING) == {quotes}
+    assert await find(system, refund_pricing) == {refund}
+
+
+async def test_a_subscriber_hears_the_current_listing_then_each_change(
+    system: ActorSystem,
+):
+    probe: TestProbe[Listing] = TestProbe(system, Listing)
+    quotes = system.spawn(provider(), "quotes")
+
+    system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+    first = await probe.expect_message_of(Listing)
+    await register(system, PRICING, quotes)
+    second = await probe.expect_message_of(Listing)
+
+    assert first.instances(PRICING) == frozenset()
+    assert second.instances(PRICING) == {quotes}
+
+
+async def test_registering_a_provider_twice_lists_it_once(system: ActorSystem):
+    probe: TestProbe[Listing] = TestProbe(system, Listing)
+    quotes = system.spawn(provider(), "quotes")
+    system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+    await probe.expect_message_of(Listing)
+
+    await register(system, PRICING, quotes)
+    await probe.expect_message_of(Listing)
+    await register(system, PRICING, quotes)
+
+    await probe.expect_no_message()
+    assert await find(system, PRICING) == {quotes}
+
+
+async def test_a_provider_that_stops_is_removed(system: ActorSystem):
+    probe: TestProbe[Listing] = TestProbe(system, Listing)
+    quotes = system.spawn(provider(), "quotes")
+    await register(system, PRICING, quotes)
+    system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+    await probe.expect_message_of(Listing)
+
+    quotes.tell(Quote(amount=-1))
+
+    removed = await probe.expect_message_of(Listing)
+    assert removed.instances(PRICING) == frozenset()
+    assert await find(system, PRICING) == frozenset()
+
+
+async def test_a_deregistered_provider_is_removed_and_no_longer_watched(
+    system: ActorSystem,
+):
+    quotes = system.spawn(provider(), "quotes")
+    await register(system, PRICING, quotes)
+    assert cell_of(quotes).watchers != ()
+
+    reply = await system.receptionist.ask(
+        lambda reply_to: Receptionist.deregister(PRICING, quotes, reply_to),
+        expect=Deregistered,
+    )
+
+    assert reply == Deregistered(key=PRICING, service=quotes)
+    assert await find(system, PRICING) == frozenset()
+    assert cell_of(quotes).watchers == ()
+
+
+async def test_a_provider_of_two_keys_stays_watched_until_both_let_it_go(
+    system: ActorSystem,
+):
+    quotes = system.spawn(provider(), "quotes")
+    other = ServiceKey("quotes", Quote)
+    await register(system, PRICING, quotes)
+    await register(system, other, quotes)
+
+    await system.receptionist.ask(
+        lambda reply_to: Receptionist.deregister(PRICING, quotes, reply_to),
+        expect=Deregistered,
+    )
+
+    assert cell_of(quotes).watchers != ()
+    assert await find(system, other) == {quotes}
+
+
+async def test_a_subscriber_that_stops_is_forgotten(system: ActorSystem):
+    letters: list[DeadLetter] = []
+    system.dead_letters.subscribe(letters.append)
+    subscriber = system.spawn(_listener([]), "subscriber")
+    system.receptionist.tell(Receptionist.subscribe(PRICING, subscriber))
+    await eventually(lambda: cell_of(subscriber).watchers != ())
+
+    subscriber.tell(_Stop())
+    await eventually(lambda: system.refs.lookup(subscriber.path) is None)
+    await register(system, PRICING, system.spawn(provider(), "quotes"))
+
+    assert [letter for letter in letters if isinstance(letter.message, Listing)] == []
+
+
+async def test_an_unsubscribed_actor_hears_no_more(system: ActorSystem):
+    probe: TestProbe[Listing] = TestProbe(system, Listing)
+    system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+    await probe.expect_message_of(Listing)
+
+    system.receptionist.tell(Receptionist.unsubscribe(PRICING, probe.ref))
+    await register(system, PRICING, system.spawn(provider(), "quotes"))
+
+    await probe.expect_no_message()
+
+
+async def test_a_message_adapter_can_subscribe(system: ActorSystem):
+    heard: list[int] = []
+    owner = system.spawn(_listener(heard), "owner")
+    owner.tell(_Subscribe())
+    await eventually(lambda: heard == [0])
+
+    await register(system, PRICING, system.spawn(provider(), "quotes"))
+
+    await eventually(lambda: heard == [0, 1])
+
+
+async def test_an_actor_registers_itself_through_its_context(system: ActorSystem):
+    def self_registering() -> Behavior[Quote]:
+        def build(ctx: ActorContext[Quote]) -> Behavior[Quote]:
+            ctx.receptionist.tell(Receptionist.register(PRICING, ctx.self_ref))
+            return provider()
+
+        return Behaviors.setup(build)
+
+    quotes = system.spawn(self_registering(), "quotes")
+
+    await eventually(lambda: cell_of(quotes).watchers != ())
+    assert await find(system, PRICING) == {quotes}
+
+
+async def test_a_ref_that_cannot_be_watched_is_refused(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    probe: TestProbe[Registered] = TestProbe(system, Registered)
+    gone = system.spawn(provider(), "gone")
+    gone.tell(Quote(amount=-1))
+    await eventually(lambda: system.refs.lookup(gone.path) is None)
+    dead = system.resolve_path(system.address, gone.path)
+
+    with caplog.at_level(logging.WARNING, logger="tapio"):
+        system.receptionist.tell(Receptionist.register(PRICING, dead, probe.ref))
+        await probe.expect_no_message()
+
+    assert "refused" in caplog.text
+    assert await find(system, PRICING) == frozenset()
+
+
+async def test_a_subscriber_that_refuses_listings_does_not_stop_the_others(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    probe: TestProbe[Listing] = TestProbe(system, Listing)
+    wrong = system.spawn(provider(), "wrong")
+
+    with caplog.at_level(logging.WARNING, logger="tapio"):
+        system.receptionist.tell(
+            Receptionist.subscribe(PRICING, cast(ActorRef[Listing], wrong))
+        )
+        system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+        await probe.expect_message_of(Listing)
+
+    assert "could not send Listing" in caplog.text
+
+
+def test_a_listing_gives_its_refs_only_for_its_own_key():
+    listing = Listing(key=PRICING, services=frozenset())
+
+    assert listing.is_for(PRICING)
+    assert not listing.is_for(ServiceKey("other", Quote))
+    with pytest.raises(ValueError, match="this listing is for"):
+        listing.instances(ServiceKey("other", Quote))
+
+
+async def test_a_peer_s_providers_are_listed_until_it_leaves():
+    with assert_no_leaked_tasks():
+        async with _remoting("one") as one, _remoting("two") as two:
+            quotes = two.spawn(provider(), "quotes")
+            probe: TestProbe[Listing] = TestProbe(one, Listing)
+            one.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+            await probe.expect_message_of(Listing)
+
+            _raw(one).tell(PeerJoined(address=str(two.address), uid=two.uid))
+            _raw(one).tell(_entries(two, version=1, refs=(quotes,)))
+            listed = await probe.expect_message_of(Listing)
+            _raw(one).tell(PeerLeft(address=str(two.address), uid=two.uid))
+            dropped = await probe.expect_message_of(Listing)
+
+            assert listed.instances(PRICING) == {quotes}
+            assert dropped.instances(PRICING) == frozenset()
+
+
+async def test_entries_from_a_stranger_or_a_stale_version_are_ignored():
+    with assert_no_leaked_tasks():
+        async with _remoting("one") as one, _remoting("two") as two:
+            first = two.spawn(provider(), "first")
+            second = two.spawn(provider(), "second")
+            _raw(one).tell(_entries(two, version=1, refs=(first,)))
+            assert await find(one, PRICING) == frozenset()
+
+            _raw(one).tell(PeerJoined(address=str(two.address), uid=two.uid))
+            _raw(one).tell(_entries(two, version=2, refs=(first,)))
+            _raw(one).tell(_entries(two, version=1, refs=(second,)))
+            _raw(one).tell(_entries(two, version=2, uid=two.uid + 1))
+
+            assert await find(one, PRICING) == {first}
+
+
+async def test_a_peer_that_restarts_loses_what_its_previous_incarnation_held():
+    with assert_no_leaked_tasks():
+        async with _remoting("one") as one, _remoting("two") as two:
+            quotes = two.spawn(provider(), "quotes")
+            address = str(two.address)
+            _raw(one).tell(PeerJoined(address=address, uid=two.uid))
+            _raw(one).tell(_entries(two, version=5, refs=(quotes,)))
+            assert await find(one, PRICING) == {quotes}
+
+            _raw(one).tell(PeerJoined(address=address, uid=two.uid + 1))
+
+            assert await find(one, PRICING) == frozenset()
+
+
+async def test_two_receptionists_that_know_each_other_sync_both_ways():
+    with assert_no_leaked_tasks():
+        async with _remoting("one") as one, _remoting("two") as two:
+            for system in (one, two):
+                system.refs.register_well_known(system.receptionist)
+            here = one.spawn(provider(), "here")
+            there = two.spawn(provider(), "there")
+            await register(one, PRICING, here)
+            await register(two, PRICING, there)
+
+            _raw(one).tell(PeerJoined(address=str(two.address), uid=two.uid))
+            _raw(two).tell(PeerJoined(address=str(one.address), uid=one.uid))
+
+            await _eventually_found(one, {here, there})
+            await _eventually_found(two, {here, there})
+
+
+class _Stop(Message):
+    """Stop the listener."""
+
+
+class _Subscribe(Message):
+    """Have the listener subscribe through an adapter."""
+
+
+class _Heard(Message):
+    """What the listener's adapter turns a listing into."""
+
+    count: int
+
+
+def _listener(heard: list[int]) -> Behavior[Any]:
+    """An actor that subscribes through an adapter and counts each listing."""
+
+    def build(ctx: ActorContext[Any]) -> Behavior[Any]:
+        adapter: ActorRef[Listing] = ctx.message_adapter(
+            lambda listing: _Heard(count=len(listing.services)), msg_type=Listing
+        )
+
+        async def on_message(message: Any) -> Behavior[Any]:
+            match message:
+                case _Stop():
+                    return Behaviors.stopped()
+                case _Subscribe():
+                    ctx.receptionist.tell(Receptionist.subscribe(PRICING, adapter))
+                case _Heard():
+                    heard.append(message.count)
+            return Behaviors.same()
+
+        return Behaviors.receive_message(
+            on_message, msg_type=_Stop | _Subscribe | _Heard | Listing
+        )
+
+    return Behaviors.setup(build)
+
+
+def _entries(
+    peer: ActorSystem,
+    *,
+    version: int,
+    refs: tuple[ActorRef[Any], ...] = (),
+    uid: int | None = None,
+) -> ReceptionistEntries:
+    """What a peer would send, written by hand."""
+    return ReceptionistEntries(
+        address=str(peer.address),
+        uid=peer.uid if uid is None else uid,
+        version=version,
+        services={PRICING.name: {PRICING.type_name: refs}} if refs else {},
+    )
+
+
+def _raw(system: ActorSystem) -> ActorRef[Any]:
+    """The receptionist, typed to take what only the cluster sends it."""
+    return system.receptionist
+
+
+async def _eventually_found(system: ActorSystem, expected: set[ActorRef[Any]]) -> None:
+    """Subscribe, and wait for a listing that holds what is expected."""
+    probe: TestProbe[Listing] = TestProbe(system, Listing)
+    system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+    seen = (await probe.expect_message_of(Listing)).instances(PRICING)
+    while seen != expected:
+        seen = (await probe.expect_message_of(Listing)).instances(PRICING)
+
+
+@asynccontextmanager
+async def _remoting(name: str) -> AsyncIterator[ActorSystem]:
+    """A system listening on a loopback port, terminated when the block ends."""
+    system = ActorSystem(
+        name, IsolatedTapioSettings(remote=IsolatedRemoteSettings(bind_port=0))
+    )
+    try:
+        yield system
+    finally:
+        await system.terminate()

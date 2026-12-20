@@ -11,8 +11,10 @@ wrong costs a round rather than a corrupt cluster.
 It publishes itself as a well-known name, because a seed node is named by an
 address in a configuration file and by nothing else. A joining node has no way
 to know any incarnation uid over there, so the bare path `/system/cluster` has
-to be addressable. That is the only weakening of the incarnation rule in the
-library, it is opt-in, and it is why this actor and not another.
+to be addressable. That weakens the incarnation rule, and it is opt-in. The
+only other system actor that does the same is a clustered node's receptionist,
+for the same reason: gossip carries a member's address and no uid of any actor
+on it.
 """
 
 import asyncio

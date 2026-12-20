@@ -332,6 +332,21 @@ class BehaviorTestKit(Generic[T]):
         return self._ctx.self_recording.inbox
 
     @property
+    def receptionist_inbox(self) -> list[Any]:
+        """What the behavior has told the receptionist, in order.
+
+        The commands are recorded rather than carried out, so a test asserts
+        that a behavior registered itself without a system to register in:
+
+        ```python
+        assert kit.receptionist_inbox == [
+            Receptionist.register(PRICING, kit.self_ref)
+        ]
+        ```
+        """
+        return self._ctx.receptionist_recording.inbox
+
+    @property
     def ctx(self) -> ActorContext[T]:
         """The context the behavior is run with."""
         return self._ctx
@@ -529,13 +544,16 @@ def _needs_a_system(what: str, needs: str) -> TapioError:
 class _KitContext(ActorContext[T]):
     """A context with no cell: it records what it is asked to do."""
 
-    __slots__ = ("_log", "_path", "_recorded", "_self", "effects")
+    __slots__ = ("_log", "_path", "_receptionist", "_recorded", "_self", "effects")
 
     def __init__(self, path: ActorPath) -> None:
         """Bind the context to the path its behavior thinks it has."""
         self._path = path
         self._log = actor_logger(path)
         self._self: RecordingRef[T] = RecordingRef(path)
+        self._receptionist: RecordingRef[Any] = RecordingRef(
+            ActorPath.root(path.system).child("system").child("receptionist", uid=1)
+        )
         self._recorded = 0
         self.effects: list[Effect] = []
 
@@ -558,6 +576,16 @@ class _KitContext(ActorContext[T]):
     def log(self) -> ActorLogAdapter:
         """A logger tagged with the path, as a real one would be."""
         return self._log
+
+    @property
+    def receptionist(self) -> ActorRef[Any]:
+        """A ref that records what the behavior tells the receptionist."""
+        return self._receptionist
+
+    @property
+    def receptionist_recording(self) -> RecordingRef[Any]:
+        """The same ref, typed so a test can read its inbox."""
+        return self._receptionist
 
     def spawn(
         self,
