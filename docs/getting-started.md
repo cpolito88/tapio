@@ -449,6 +449,10 @@ the network is doing.
   [Supervision](supervision.md) for the four decisions and exactly what a
   restart keeps, and [The life of an actor](lifecycle.md) for signals,
   watching and shutdown.
+- The receptionist, where an actor registers the service it offers under a
+  typed `ServiceKey` and others find it or subscribe to who provides it, on
+  this node and, in a cluster, on every member. See
+  [Finding actors](receptionist.md).
 - The remoting pages: [Overview](remoting.md) has the table of what is and is
   not transparent, [When a node stops answering](unreachable.md) has the
   failure that can be wrong about a live peer, and [Security](security.md) has

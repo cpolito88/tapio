@@ -22,8 +22,9 @@ reported unreachable by the nodes watching it. Downing: with a strategy
 configured, the losing side of a partition is written off rather than blocking
 the leader for ever, and the losing side downs itself. And the user-facing
 surface an application reacts to membership through: cluster events delivered to
-an actor's mailbox, roles, a cluster singleton with handoff, and a group router
-over the members of a role.
+an actor's mailbox, roles, a cluster singleton with handoff, a group router
+over the members of a role, and a receptionist that lists the providers of a
+service on every member.
 
 The surface is deliberately small. Clustering earns its keep only when an
 application reacts to membership, and reacting is easiest when a change is just
@@ -430,6 +431,19 @@ The message type is named rather than read off a routee, because the routees are
 on other nodes and there is no spawned child here to read it from. That is the
 only difference in how the two routers are built.
 
+## Finding actors across the cluster
+
+The [receptionist](receptionist.md) works the same on a clustered system as on a
+single one, and its listing covers every member. A provider registered on one
+node is listed on all of them. A member that is removed or becomes unreachable
+has its providers dropped, the same rule a group router follows.
+
+A group router reaches one actor per member, at a path published as a
+well-known name. The receptionist lists any number of actors per member, typed
+by their key, and needs no well-known name from the application. Use a group
+router to spread work over one actor per node, and the receptionist to find
+actors that come and go.
+
 ## Managing a cluster
 
 Reading a cluster's membership and downing a stuck member are things an
@@ -527,5 +541,7 @@ so it can be addressed by a bare path with no incarnation uid. That is the
 opposite of [the rule refs normally follow](remoting.md), and it is opt-in for
 exactly one reason: a seed is named by an address in a configuration file, and
 a joining node has no way to know which incarnation is answering over there.
-Every other ref still carries its uid and still addresses one incarnation
-only.
+A clustered system's receptionist is published at `/system/receptionist` for
+the same reason: gossip tells a member another member's address and no uid of
+any actor on it. Every other ref still carries its uid and still addresses one
+incarnation only.

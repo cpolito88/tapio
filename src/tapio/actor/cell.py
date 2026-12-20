@@ -38,11 +38,13 @@ from tapio.actor.dead_letters import (
     Carrier,
     DeadLetterOffice,
     DeadLetterReason,
+    DeadLetterRef,
     RuntimeMessage,
 )
 from tapio.actor.events import EventStream
 from tapio.actor.mailbox import Envelope, Mailbox, MailboxConfig
 from tapio.actor.path import ActorPath
+from tapio.actor.receptionist import RECEPTIONIST_NAME, ReceptionistCommand
 from tapio.actor.ref import ActorRef
 from tapio.actor.restarts import RestartLog
 from tapio.actor.signals import ChildFailed, PostStop, PreRestart, Signal, Terminated
@@ -225,6 +227,13 @@ class ActorRuntime:
 
     Installed by the system, and `None` only for a cell built directly in a
     test, which has no system to resolve against.
+    """
+
+    receptionist: ActorRef[Any] | None = None
+    """This system's receptionist, which `ctx.receptionist` hands out.
+
+    Installed by the system once it has spawned the receptionist, and `None`
+    only for a cell built directly in a test.
     """
 
     guardian_failure: Callable[[ActorPath, BaseException], None] | None = None
@@ -1611,6 +1620,21 @@ class _CellContext(ActorContext[T]):
     def log(self) -> ActorLogAdapter:
         """A logger that tags every record with this actor's path."""
         return self._cell.log
+
+    @property
+    def receptionist(self) -> ActorRef[ReceptionistCommand]:
+        """This system's receptionist, or a dead-letter target without one."""
+        runtime = self._cell.runtime
+        if runtime.receptionist is not None:
+            return runtime.receptionist
+        # Only a cell built directly in a test has no system, and so no
+        # receptionist. A send to it is accounted for rather than lost.
+        return DeadLetterRef(  # pragma: no cover - every system installs one
+            ActorPath.root(runtime.name).child("system").child(RECEPTIONIST_NAME),
+            dead_letters=runtime.dead_letters,
+            reason=DeadLetterReason.UNKNOWN_RECIPIENT,
+            home=runtime.address,
+        )
 
     def spawn(
         self,

@@ -18,6 +18,13 @@ from tapio.actor.context import ActorContext
 from tapio.actor.dead_letters import DeadLetter, DeadLetterReason, Subscription
 from tapio.actor.mailbox import MailboxConfig, OverflowStrategy
 from tapio.actor.path import ActorPath
+from tapio.actor.receptionist import (
+    Deregistered,
+    Listing,
+    Receptionist,
+    Registered,
+    ServiceKey,
+)
 from tapio.actor.ref import ActorRef
 from tapio.actor.router import RoundRobin, Routers, RoutingStrategy
 from tapio.actor.signals import (
@@ -46,14 +53,19 @@ __all__ = [
     "DeadLetter",
     "DeadLetterReason",
     "Decision",
+    "Deregistered",
+    "Listing",
     "MailboxConfig",
     "OverflowStrategy",
     "PostStop",
     "PreRestart",
     "PromiseRef",
+    "Receptionist",
+    "Registered",
     "RoundRobin",
     "Routers",
     "RoutingStrategy",
+    "ServiceKey",
     "Signal",
     "SignalHandler",
     "StashBuffer",

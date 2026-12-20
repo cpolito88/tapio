@@ -34,6 +34,12 @@ Generated from the source, so it cannot drift from what is installed.
 
 ::: tapio.actor.ask.PromiseRef
 
+## Receptionist
+
+::: tapio.actor.receptionist
+
+::: tapio.cluster.receptionist
+
 ## Timers and stash
 
 ::: tapio.actor.timers.TimerScheduler

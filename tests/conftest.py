@@ -72,6 +72,10 @@ class FakeContext(ActorContext[Message]):
     def log(self) -> ActorLogAdapter:
         return actor_logger(self._path)
 
+    @property
+    def receptionist(self) -> ActorRef[Any]:
+        raise NotImplementedError
+
     def spawn(
         self,
         behavior: Behavior[U],

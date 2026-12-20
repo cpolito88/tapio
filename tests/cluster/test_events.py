@@ -53,8 +53,16 @@ def recorder(seen: list[tuple[str, str]]) -> Behavior[ClusterEvent]:
 
 
 def subscribers(node: Node) -> tuple[ActorPath, ...]:
-    """The paths the node's daemon currently delivers events to."""
-    return node.cluster._daemon.subscribers
+    """The paths the daemon delivers events to, the runtime's own left out.
+
+    The receptionist's bridge under `/system` subscribes on every clustered
+    node, so it is not one of the subscribers a test made.
+    """
+    return tuple(
+        path
+        for path in node.cluster._daemon.subscribers
+        if path.elements[:1] != ("system",)
+    )
 
 
 async def joined(nodes):

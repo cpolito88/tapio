@@ -10,6 +10,13 @@ from tapio.actor.dead_letters import DeadLetter, DeadLetterReason
 from tapio.actor.events import EventStream, Subscription
 from tapio.actor.mailbox import MailboxConfig, OverflowStrategy
 from tapio.actor.path import ActorPath
+from tapio.actor.receptionist import (
+    Deregistered,
+    Listing,
+    Receptionist,
+    Registered,
+    ServiceKey,
+)
 from tapio.actor.ref import ActorRef
 from tapio.actor.router import RoundRobin, Routers, RoutingStrategy
 from tapio.actor.signals import ChildFailed, PostStop, PreRestart, Signal, Terminated
@@ -87,10 +94,12 @@ __all__ = [
     "DeadLetter",
     "DeadLetterReason",
     "Decision",
+    "Deregistered",
     "EventStream",
     "FrameTooLargeError",
     "HandshakeError",
     "InsecureRemoteConfig",
+    "Listing",
     "MailboxConfig",
     "MailboxFullError",
     "ManagementSettings",
@@ -105,11 +114,14 @@ __all__ = [
     "PeerUnreachable",
     "PostStop",
     "PreRestart",
+    "Receptionist",
     "RefResolutionError",
+    "Registered",
     "RemoteSettings",
     "RoundRobin",
     "Routers",
     "RoutingStrategy",
+    "ServiceKey",
     "Signal",
     "Spawn",
     "SpawnFailed",

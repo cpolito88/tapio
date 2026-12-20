@@ -43,6 +43,7 @@ from tapio.cluster.messages import (
     Subscribe,
     Unsubscribe,
 )
+from tapio.cluster.receptionist import BRIDGE_NAME, receptionist_bridge
 from tapio.errors import ClusterError
 from tapio.remote.address import Address
 from tapio.remote.endpoint import RemoteEndpoint
@@ -200,6 +201,18 @@ class Cluster:
         )
         self._ref: ActorRef[ClusterMessage] = system.spawn_system_actor(
             self._daemon.behavior(), DAEMON_NAME
+        )
+        # The receptionist on another member addresses this one by its bare
+        # path, since gossip carries a member's address and no uid of any actor
+        # on it. Published here, before this node joins, so it is already
+        # reachable when the first member hears that this one is up.
+        system.refs.register_well_known(system.receptionist)
+        system.spawn_system_actor(
+            receptionist_bridge(
+                system.receptionist,
+                sync_interval=self._settings.receptionist_sync_interval,
+            ),
+            BRIDGE_NAME,
         )
         self._management: ClusterManagement | None = None
         if self._management_listener is not None and management is not None:

@@ -19,8 +19,9 @@ supervision, and Pydantic models throughout.
 > Nodes can form a cluster and agree on who is in it, watch one another for
 > silence, and, given a downing strategy, resolve a partition by downing the
 > losing side rather than blocking on it for ever. Applications react to
-> membership through cluster events delivered to an actor's mailbox, and can run
-> a singleton on the oldest member of a role or route work over a group of them.
+> membership through cluster events delivered to an actor's mailbox, can run
+> a singleton on the oldest member of a role or route work over a group of them,
+> and can find actors by the service they offer on every member.
 
 > **Why this exists.** `tapio` is a testbed for AI agentic development. The
 > point of the project is to find out what coding agents can carry on their
@@ -45,6 +46,8 @@ trees. It keeps the mythological lineage of Akka (Sámi) and Apache Pekko
 - **Supervision**: restart with backoff, escalate, stop. Failure policy is a
   first-class thing rather than scattered `try`/`except`
 - **Death watch**: learn when a child dies, without polling
+- **Receptionist**: register an actor under a typed service key, and find or
+  subscribe to its providers instead of passing refs around
 - **Ask, timers, stash, routers**: the patterns you would otherwise hand-roll
 - **Remoting**: two systems on a TCP link, sending each other typed messages
 - **Membership**: nodes gossip a view of the cluster that they all converge

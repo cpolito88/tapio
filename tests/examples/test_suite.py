@@ -30,6 +30,7 @@ from tapio_examples import (
     partition,
     ping_pong,
     rate_limiter,
+    receptionist,
     remote_ask,
     remote_spawn,
     rolling_restart,
@@ -61,6 +62,7 @@ ASSERTED = {
     "partition",
     "ping_pong",
     "rate_limiter",
+    "receptionist",
     "remote_ask",
     "remote_spawn",
     "rolling_restart",
@@ -178,6 +180,21 @@ async def test_death_watch():
         "registry: registered grace, holding 2",
         "registry: ada stopped, holding 1",
         "registry: holding ['grace']",
+    ]
+
+
+async def test_receptionist():
+    with assert_no_leaked_tasks():
+        lines = await receptionist.main()
+
+    # The shop hears each provider register and hears one stop, with nothing
+    # telling it to look. The provider that is left is the one it then uses.
+    assert lines == [
+        "shop: 0 pricing providers",
+        "shop: 1 pricing providers",
+        "shop: 2 pricing providers",
+        "shop: 1 pricing providers",
+        "dear quotes 120 cents",
     ]
 
 

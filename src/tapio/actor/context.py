@@ -13,6 +13,7 @@ from tapio.validation import MessageType
 
 if TYPE_CHECKING:  # behavior.py imports this module, so importing it back at
     from tapio.actor.behavior import Behavior  # runtime would be a cycle
+    from tapio.actor.receptionist import ReceptionistCommand
 
 __all__ = ["ActorContext"]
 
@@ -54,6 +55,20 @@ class ActorContext(ABC, Generic[T]):
     @abstractmethod
     def log(self) -> ActorLogAdapter:
         """A logger that tags every record with this actor's path."""
+
+    @property
+    @abstractmethod
+    def receptionist(self) -> "ActorRef[ReceptionistCommand]":
+        """This system's receptionist, where actors find each other by service.
+
+        ```python
+        ctx.receptionist.tell(Receptionist.register(PRICING, ctx.self_ref))
+        ```
+
+        Each system runs one, at `/system/receptionist`. In a cluster it lists
+        the providers on every member. See
+        [tapio.actor.receptionist][] for what it accepts.
+        """
 
     @abstractmethod
     def spawn(

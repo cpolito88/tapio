@@ -45,6 +45,7 @@ nav:
   - Playground: playground/index.md
   - The life of an actor: lifecycle.md
   - Supervision: supervision.md
+  - Finding actors: receptionist.md
   - Blocking calls: blocking.md
   - Testing: testing.md
   - Remoting:
