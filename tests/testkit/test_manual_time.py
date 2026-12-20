@@ -20,7 +20,8 @@ from tapio import (
 )
 from tapio.actor import ActorContext
 from tapio.testkit import ManualTime, ManualTimeLoop, TestProbe, TimeStalledError
-from tapio.testkit.manual_time import within_real_time
+from tapio.testkit.manual_time import terminate_system, within_real_time
+from tapio.testkit.settings import IsolatedTapioSettings
 from tests.failures import BoomError
 
 
@@ -161,6 +162,89 @@ async def test_an_ask_times_out_when_its_deadline_passes_in_virtual_time(
 
     with pytest.raises(AskTimeoutError):
         await asking
+
+
+async def test_an_ask_awaited_through_advance_until_times_out(
+    manual_time: ManualTime, system: ActorSystem
+):
+    ref = system.spawn(silent(), "silent")
+
+    with pytest.raises(AskTimeoutError):
+        await manual_time.advance_until(
+            ref.ask(lambda me: Ping(reply_to=me), expect=Tick),
+            limit=timedelta(minutes=1),
+        )
+
+    assert manual_time.elapsed == system.settings.ask_timeout
+
+
+async def test_advance_until_stops_the_clock_when_the_awaitable_is_done(
+    manual_time: ManualTime,
+):
+    result = await manual_time.advance_until(
+        asyncio.sleep(30, result="done"), limit=timedelta(minutes=1)
+    )
+
+    assert result == "done"
+    assert manual_time.elapsed == timedelta(seconds=30)
+
+
+async def test_advance_until_gives_up_at_its_limit(manual_time: ManualTime):
+    with pytest.raises(TimeoutError, match="60s of virtual time"):
+        await manual_time.advance_until(asyncio.sleep(120), limit=timedelta(minutes=1))
+
+    assert manual_time.elapsed == timedelta(minutes=1)
+
+
+async def test_an_awaitable_that_cancels_itself_is_not_a_timeout(
+    manual_time: ManualTime,
+):
+    async def gives_up() -> None:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await manual_time.advance_until(gives_up(), limit=timedelta(minutes=1))
+
+
+async def test_cancelling_advance_until_cancels_what_it_waits_for(
+    manual_time: ManualTime,
+):
+    sleeping = asyncio.create_task(asyncio.sleep(3600))
+    waiting = asyncio.create_task(
+        manual_time.advance_until(sleeping, limit=timedelta(hours=2))
+    )
+    await asyncio.sleep(0)
+
+    waiting.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    with pytest.raises(asyncio.CancelledError):
+        await sleeping
+    assert manual_time.elapsed == timedelta(0)
+
+
+async def test_terminate_system_lets_the_shutdown_deadline_pass(
+    manual_time: ManualTime,
+):
+    shutdown_timeout = timedelta(seconds=10)
+    system = ActorSystem(
+        "wedged", IsolatedTapioSettings(shutdown_timeout=shutdown_timeout)
+    )
+    entered = asyncio.Event()
+
+    async def wedge(message: Tick) -> Behavior[Tick]:
+        entered.set()
+        await asyncio.sleep(3600)
+        return Behaviors.same()
+
+    system.spawn(Behaviors.receive_message(wedge), "wedged").tell(Tick())
+    await entered.wait()
+
+    await terminate_system(system)
+
+    assert system.is_terminating
+    assert manual_time.elapsed == shutdown_timeout
 
 
 async def test_a_restart_waits_out_its_backoff_in_virtual_time(

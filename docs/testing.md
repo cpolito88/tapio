@@ -128,12 +128,18 @@ runs as before:
 --8<-- "tests/conftest.py:loop_factories"
 ```
 
+The `actor_system` fixture terminates its system with `terminate_system`. On
+manual time that moves the clock past the shutdown deadline, so an actor still
+in a handler when the test ends does not stall the teardown. A test that
+starts a system of its own can do the same.
+
 Three limits follow from a clock that only the test moves:
 
-- A test that awaits something only a timer can finish, such as an `ask`, has
-  to advance the clock first, or start the wait in a task and advance while it
-  runs. A loop left idle with nothing to wake it raises `TimeStalledError`
-  after ten real seconds, rather than hanging.
+- A test that awaits something only a timer can finish, such as an `ask` that
+  is meant to time out, awaits it through `manual_time.advance_until(...)`.
+  That moves the clock until the awaitable is done, up to a virtual limit. A
+  loop left idle with nothing to wake it raises `TimeStalledError` after ten
+  real seconds, rather than hanging.
 - `advance` does not wait for threads. Work handed to the blocking pool may
   still be running when it returns.
 - Real sockets do not follow the virtual clock, so remoting tests keep real
