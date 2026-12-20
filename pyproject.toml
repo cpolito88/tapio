@@ -79,7 +79,9 @@ packages = ["src/tapio"]
 [dependency-groups]
 dev = [
     "pytest>=8.0",
-    "pytest-asyncio>=0.23",
+    # 1.4 added the pytest_asyncio_loop_factories hook, which is how a test
+    # that asks for manual_time gets its ManualTimeLoop.
+    "pytest-asyncio>=1.4",
     "pytest-cov>=5.0",
     "pytest-benchmark>=4.0",
     "hypothesis>=6.100",

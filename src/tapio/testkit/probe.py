@@ -25,6 +25,11 @@ await probe.expect_terminated(worker)
 Every wait has a deadline, and running out of it is an `AssertionError` naming
 what was expected and what arrived. A test that hangs tells you nothing; a
 test that fails in a second tells you what it was waiting for.
+
+The deadlines are real time, even under
+[manual time][tapio.testkit.manual_time]. A probe is the test's stopwatch, not
+part of the system under test, so a missing message fails the test after a
+real three seconds instead of waiting for virtual time that nobody moves.
 """
 
 import asyncio
@@ -39,6 +44,7 @@ from tapio.actor.ref import ActorRef
 from tapio.actor.signals import Signal, Terminated
 from tapio.actor.system import ActorSystem
 from tapio.message import Message
+from tapio.testkit.manual_time import within_real_time
 from tapio.validation import MessageType
 
 __all__ = ["TestProbe"]
@@ -223,12 +229,13 @@ class TestProbe(Generic[T]):
         Raises:
             AssertionError: If a message arrived.
         """
-        window = (within if within is not None else NO_MESSAGE_WINDOW).total_seconds()
+        window = within if within is not None else NO_MESSAGE_WINDOW
         try:
-            message = await asyncio.wait_for(self._messages.get(), window)
+            message = await within_real_time(self._messages.get(), window)
         except TimeoutError:
             return
-        msg = f"expected nothing at {self.path} within {window:g}s, got {message!r}"
+        seconds = window.total_seconds()
+        msg = f"expected nothing at {self.path} within {seconds:g}s, got {message!r}"
         raise AssertionError(msg)
 
     async def expect_terminated(
@@ -277,10 +284,11 @@ class TestProbe(Generic[T]):
         timeout: timedelta | None,  # noqa: ASYNC109 - a probe deadline
     ) -> Any:
         """Wait for one item, and say what was expected if none comes."""
-        seconds = (timeout if timeout is not None else DEFAULT_TIMEOUT).total_seconds()
+        deadline = timeout if timeout is not None else DEFAULT_TIMEOUT
         try:
-            return await asyncio.wait_for(queue.get(), seconds)
+            return await within_real_time(queue.get(), deadline)
         except TimeoutError:
+            seconds = deadline.total_seconds()
             msg = f"expected {expected} at {self.path} within {seconds:g}s, got nothing"
             raise AssertionError(msg) from None
 

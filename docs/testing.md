@@ -4,8 +4,8 @@ Actors are asynchronous, and a test that pokes one and then hopes is a test
 that fails on somebody else's laptop. The TestKit exists so that a test says
 what it is waiting for, and fails saying what it was waiting for.
 
-It ships with the library, in `tapio.testkit`, and it is three things for
-three kinds of test. Every block below is included from tapio's own suite, so
+It ships with the library, in `tapio.testkit`, and it is a few things for
+different kinds of test. Every block below is included from tapio's own suite, so
 the code on this page is code that runs.
 
 ## A probe, for testing an actor
@@ -96,6 +96,48 @@ switching remoting on.
 
 The fixtures are async, so an asyncio test runner has to be installed.
 `pytest-asyncio` in auto mode is what tapio's own suite uses.
+
+## Time that the test controls
+
+A test of a timer, an ask deadline or a restart backoff would otherwise wait
+for it, or shorten it to a value that only works on a fast machine. Manual
+time runs the test on a loop whose clock stands still until the test moves it:
+
+```python
+--8<-- "tests/docs/test_testing_page.py:manual_time"
+```
+
+`advance` moves the virtual clock, runs everything that falls due on the way
+in the order it falls due, and returns once the loop has nothing left to run.
+By then every message those timers sent has been handled. The five virtual
+minutes above take a few milliseconds of real time.
+
+The runtime reads time from its event loop and nowhere else. Timers, ask
+deadlines, restart backoff, heartbeats and the shutdown deadline therefore all
+follow the virtual clock, and no part of the runtime is replaced to make this
+work. A probe's own deadlines are the exception: they stay in real time. A
+probe is the test's stopwatch, so a message that never comes fails the test
+after a real three seconds instead of waiting for time that nobody moves.
+
+Only the test runner can choose the loop a test runs on. With pytest-asyncio
+1.4 or later, one hook in `conftest.py` does it. A test that asks for the
+`manual_time` fixture then runs on a `ManualTimeLoop`, and every other test
+runs as before:
+
+```python
+--8<-- "tests/conftest.py:loop_factories"
+```
+
+Three limits follow from a clock that only the test moves:
+
+- A test that awaits something only a timer can finish, such as an `ask`, has
+  to advance the clock first, or start the wait in a task and advance while it
+  runs. A loop left idle with nothing to wake it raises `TimeStalledError`
+  after ten real seconds, rather than hanging.
+- `advance` does not wait for threads. Work handed to the blocking pool may
+  still be running when it returns.
+- Real sockets do not follow the virtual clock, so remoting tests keep real
+  time.
 
 ## The invariant the suite has to keep honest
 

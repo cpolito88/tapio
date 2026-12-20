@@ -1,6 +1,6 @@
 """Test support: helpers for asserting things about a running system.
 
-Three pieces, for three kinds of test.
+Four pieces, for four kinds of test.
 
 [TestProbe][tapio.testkit.probe.TestProbe] is an actor in a real system whose
 job is to be asserted about. Hand its ref to the code under test and expect
@@ -9,6 +9,10 @@ what arrives.
 [BehaviorTestKit][tapio.testkit.behavior.BehaviorTestKit] runs one behavior
 with no system at all, for testing the function a handler is: what it returns,
 what it sends, what it spawns.
+
+[ManualTime][tapio.testkit.manual_time.ManualTime] is for code that waits:
+timers, ask deadlines and restart backoff. The test moves a virtual clock, and
+everything due in that time happens before the call returns.
 
 `two_nodes` and the leak assertions are for the runtime itself: two systems on
 loopback with a network you can break, and the checks that a block of work
@@ -30,6 +34,7 @@ from tapio.testkit.behavior import (
     deprecated_spawned,
 )
 from tapio.testkit.leaks import assert_no_leaked_tasks, assert_no_leaked_threads
+from tapio.testkit.manual_time import ManualTime, ManualTimeLoop, TimeStalledError
 from tapio.testkit.probe import DEFAULT_TIMEOUT, NO_MESSAGE_WINDOW, TestProbe
 from tapio.testkit.remote import (
     LinkFaults,
@@ -58,9 +63,12 @@ __all__ = [
     "IsolatedTLSSettings",
     "IsolatedTapioSettings",
     "LinkFaults",
+    "ManualTime",
+    "ManualTimeLoop",
     "RecordingRef",
     "SpawnedChild",
     "TestProbe",
+    "TimeStalledError",
     "TwoNodes",
     "Watched",
     "assert_no_leaked_tasks",
