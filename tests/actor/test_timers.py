@@ -1,8 +1,10 @@
 """Tests for timers: an actor sending itself a message later.
 
-The timings are deliberately coarse. What these tests are really about is
-ownership: a timer belongs to the cell that scheduled it, so a tick can never
-reach a stopped actor or a later incarnation.
+What these tests are really about is ownership: a timer belongs to the cell
+that scheduled it, so a tick can never reach a stopped actor or a later
+incarnation. The tests that assert a tick does not come run on manual time,
+so they can wait a virtual minute for it at no cost. The rest keep real time
+where a slow handler or a blocked loop is the point.
 """
 
 import asyncio
@@ -27,7 +29,7 @@ from tapio import (
 )
 from tapio.actor import ActorContext
 from tapio.actor.cell import LocalActorRef
-from tapio.testkit import assert_no_leaked_tasks
+from tapio.testkit import ManualTime, assert_no_leaked_tasks
 from tests.failures import BoomError, eventually
 
 
@@ -100,13 +102,14 @@ def scheduler_of(ref: object) -> TimerScheduler[Any_]:
     return ref.cell.timers
 
 
-async def test_a_single_timer_fires_once(system: ActorSystem):
+async def test_a_single_timer_fires_once(manual_time: ManualTime, system: ActorSystem):
     seen: list[str] = []
     ref = system.spawn(ticker(seen), name="ticker")
 
     ref.tell(Start(kind="single", delay_ms=5))
-    await eventually(lambda: seen.count("tick t") == 1)
-    await asyncio.sleep(0.05)
+    await manual_time.advance(timedelta(milliseconds=5))
+    assert seen.count("tick t") == 1
+    await manual_time.advance(timedelta(minutes=1))
 
     assert seen.count("tick t") == 1
     assert not scheduler_of(ref).is_active("t")
@@ -157,15 +160,18 @@ async def test_a_fixed_rate_timer_catches_up_after_a_stall():
         await eventually(lambda: len(seen) >= 10)
 
 
-async def test_a_timer_is_cancelled_by_key(system: ActorSystem):
+async def test_a_timer_is_cancelled_by_key(
+    manual_time: ManualTime, system: ActorSystem
+):
     seen: list[str] = []
     ref = system.spawn(ticker(seen), name="ticker")
     ref.tell(Start(kind="fixed_delay", delay_ms=2))
-    await eventually(lambda: seen.count("tick t") >= 2)
+    await manual_time.advance(timedelta(milliseconds=4))
+    assert seen.count("tick t") == 2
 
     scheduler_of(ref).cancel("t")
     settled = len(seen)
-    await asyncio.sleep(0.02)
+    await manual_time.advance(timedelta(minutes=1))
 
     assert len(seen) == settled
     assert not scheduler_of(ref).is_active("t")
@@ -178,22 +184,27 @@ def test_cancelling_an_unknown_key_is_harmless(system: ActorSystem):
     scheduler_of(ref).cancel_all()
 
 
-async def test_starting_a_timer_under_a_live_key_replaces_it(system: ActorSystem):
+async def test_starting_a_timer_under_a_live_key_replaces_it(
+    manual_time: ManualTime, system: ActorSystem
+):
     """Which is what makes "reset the idle timeout" one call rather than two."""
     seen: list[str] = []
     ref = system.spawn(ticker(seen), name="ticker")
 
     ref.tell(Start(key="t", kind="single", delay_ms=40))
     ref.tell(Start(key="t", kind="single", delay_ms=2))
-    await eventually(lambda: seen.count("tick t") == 1)
-    await asyncio.sleep(0.06)
+    await manual_time.advance(timedelta(milliseconds=2))
+    assert seen.count("tick t") == 1
+    await manual_time.advance(timedelta(minutes=1))
 
     # The replaced timer never fired, so the second tick that a naive
     # implementation would deliver is absent.
     assert seen.count("tick t") == 1
 
 
-async def test_a_restart_cancels_the_timers(system: ActorSystem):
+async def test_a_restart_cancels_the_timers(
+    manual_time: ManualTime, system: ActorSystem
+):
     """The restart rule for timers, asserted here beside the feature.
 
     A tick scheduled by the incarnation that failed must not reach the one
@@ -205,15 +216,17 @@ async def test_a_restart_cancels_the_timers(system: ActorSystem):
     )
 
     ref.tell(Start(key="t", kind="fixed_delay", delay_ms=40))
-    await eventually(lambda: scheduler_of(ref).is_active("t"))
+    await manual_time.advance(timedelta(0))
+    assert scheduler_of(ref).is_active("t")
 
     ref.tell(Fail())
-    await eventually(lambda: seen.count("setup") == 2)
+    await manual_time.advance(timedelta(0))
+    assert seen.count("setup") == 2
 
     assert scheduler_of(ref).keys == ()
     # And it stays that way: the cancelled timer does not fire into the new
     # incarnation once its original delay elapses.
-    await asyncio.sleep(0.06)
+    await manual_time.advance(timedelta(minutes=1))
     assert "tick t" not in seen
 
 

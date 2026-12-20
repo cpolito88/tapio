@@ -14,6 +14,7 @@ from tapio import (
     DeadLetter,
     DeadLetterReason,
     Message,
+    TimerScheduler,
 )
 from tapio.actor import ActorContext, ActorRef
 from tapio.testkit import (
@@ -65,6 +66,14 @@ class Retire(Message):
     """Tells an actor to stop through its own behavior."""
 
 
+class Remind(Message):
+    """What the reminder's timer sends it."""
+
+
+class Reminded(Message):
+    """What the reminder tells whoever is waiting."""
+
+
 def greeter_behavior() -> Behavior[Greet]:
     """The actor under test on this page."""
 
@@ -73,6 +82,21 @@ def greeter_behavior() -> Behavior[Greet]:
         return Behaviors.same()
 
     return Behaviors.receive_message(on_greet, msg_type=Greet)
+
+
+def reminder(after: timedelta, to: ActorRef[Reminded]) -> Behavior[Remind]:
+    """An actor that sends one reminder, once a delay has passed."""
+
+    def build(timers: TimerScheduler[Remind]) -> Behavior[Remind]:
+        timers.start_single("remind", Remind(), after)
+
+        async def on_remind(message: Remind) -> Behavior[Remind]:
+            to.tell(Reminded())
+            return Behaviors.same()
+
+        return Behaviors.receive_message(on_remind, msg_type=Remind)
+
+    return Behaviors.with_timers(build)
 
 
 def retiring() -> Behavior[Retire]:
@@ -143,6 +167,21 @@ async def test_the_greeter(actor_system):
 
 
 # --8<-- [end:probe]
+
+
+# --8<-- [start:manual_time]
+async def test_a_reminder(manual_time, actor_system, make_probe):
+    probe = make_probe(Reminded)
+    actor_system.spawn(reminder(timedelta(minutes=5), probe.ref), "reminder")
+
+    await manual_time.advance(timedelta(minutes=4))
+    await probe.expect_no_message()
+
+    await manual_time.advance(timedelta(minutes=1))
+    await probe.expect_message(Reminded())
+
+
+# --8<-- [end:manual_time]
 
 
 # --8<-- [start:watch]

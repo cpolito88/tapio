@@ -8,7 +8,10 @@ import pytest
 DOCS = Path(__file__).parents[2] / "docs"
 
 _BLOCK = re.compile(r"^```python\n(.*?)^```", re.MULTILINE | re.DOTALL)
-_INCLUDE = re.compile(r'--8<-- "(examples|tests/docs)/[^"]+"')
+# The suite's root conftest is allowed too. It holds the loop factory hook the
+# testing page shows, and moving the hook elsewhere would stop it applying to
+# the whole suite.
+_INCLUDE = re.compile(r'--8<-- "(examples/|tests/docs/|tests/conftest\.py:)[^"]+"')
 
 
 def _pages() -> list[Path]:

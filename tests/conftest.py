@@ -30,8 +30,21 @@ from tapio.testkit import (
     IsolatedTapioSettings,
     assert_no_leaked_tasks,
 )
+from tapio.testkit.plugin import LoopFactory, loop_factories
 from tapio.validation import MessageType
 from tests.messages import Greeted
+
+
+# --8<-- [start:loop_factories]
+def pytest_asyncio_loop_factories(
+    config: pytest.Config, item: pytest.Item
+) -> dict[str, LoopFactory]:
+    """Run a test that asks for `manual_time` on a manual-time loop."""
+    return loop_factories(item)
+
+
+# --8<-- [end:loop_factories]
+
 
 # The fake stands in for a real context, so its spawning methods stay generic
 # in the child protocol the way `ActorContext` declares them. Pinning them to

@@ -234,6 +234,8 @@ Generated from the source, so it cannot drift from what is installed.
 
 ::: tapio.testkit.behavior.RecordingRef
 
+::: tapio.testkit.manual_time
+
 ::: tapio.testkit.plugin
 
 ::: tapio.testkit.settings
