@@ -157,9 +157,9 @@ jobs:
   # deploy survives a patch release and a bot may do the bumping.
   #
   # Dormant until the repository variable AUTORELEASE is set to "true", in the
-  # same spirit as PUBLISH_DOCS above. Publishing to PyPI is deliberately not
-  # here: this job tags, builds and attaches the artifacts to a GitHub release,
-  # and `uv publish` stays a decision somebody makes.
+  # same spirit as PUBLISH_DOCS above. Publishing to PyPI is not here: this job
+  # tags, builds and attaches the files to a GitHub release, and the `publish`
+  # job below uploads those files.
   release:
     needs: ci
     if: >-
@@ -195,23 +195,56 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: make release
 
-      # Separate from the tag on purpose. Tagging is reversible and an upload
-      # is not: PyPI never lets a version be re-used, even after a deletion,
-      # so this waits on its own variable rather than riding on AUTORELEASE.
-      #
-      # The alternative to a token is trusted publishing, where PyPI accepts an
-      # OIDC identity from this workflow and no secret exists to leak. Worth
-      # moving to once the project exists on PyPI.
+  # Uploads the release that the job above made to PyPI, with no token.
+  #
+  # PyPI trusts this workflow as a publisher: the `tapio-py` project names the
+  # repository, `ci.yml` and the `pypi` environment, and accepts an upload
+  # from a job that can prove it is that workflow with a GitHub OIDC token.
+  # There is no long-lived secret to leak or rotate. The same identity signs a
+  # PEP 740 attestation for each file, so anyone can check that a file on PyPI
+  # was built by this repository's workflow. `make publish` has the details.
+  #
+  # A separate job, so the permission to mint an OIDC token belongs to the
+  # steps that need it and nothing else. `make release` runs semantic-release
+  # and the build backend, which are a lot of third-party code to hand an
+  # identity PyPI would accept. This job runs no project code: it downloads
+  # the files the release job built, signs them, and uploads them.
+  #
+  # Separate from AUTORELEASE on purpose. Tagging is reversible and an upload
+  # is not: PyPI never lets a version be re-used, even after a deletion, so
+  # this waits on its own variable, PUBLISH_PYPI.
+  publish:
+    needs: release
+    if: vars.PUBLISH_PYPI == 'true'
+    runs-on: ubuntu-latest
+    # Never cancelled, for the same reason as the release job: an upload
+    # stopped halfway leaves a version PyPI holds only part of.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    # The environment is part of the identity PyPI checks, and it is where
+    # required reviewers or a branch rule can be added to gate an upload.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/tapio-py/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The tags, so `make publish` can tell whether this commit is a
+          # release. The release job pushed the tag before this job started.
+          fetch-depth: 0
+
+      # No cache here. The job installs a few wheels, and a cache restored
+      # into the job that can upload to PyPI is one more input to trust.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
       - name: make publish
-        if: vars.PUBLISH_PYPI == 'true'
         env:
-          UV_PUBLISH_TOKEN: ${{ secrets.UV_PUBLISH_TOKEN }}
-        run: |
-          # Checked here rather than in the step `if`, because the secrets
-          # context is not readable from one. A repository with the variable
-          # set and no token should say so, not upload nothing quietly.
-          if [ -z "${UV_PUBLISH_TOKEN:-}" ]; then
-            echo "PUBLISH_PYPI is true but UV_PUBLISH_TOKEN is not set."
-            exit 1
-          fi
-          make publish
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make publish

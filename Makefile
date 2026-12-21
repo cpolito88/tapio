@@ -173,7 +173,7 @@ release: ## Tag and build from the commits (CI runs this, not you)
 	$(UV) run semantic-release publish
 
 .PHONY: publish
-publish: ## Publish to PyPI, if this commit is a release (needs UV_PUBLISH_TOKEN)
+publish: ## Sign and publish the release at HEAD to PyPI (CI runs this, not you)
 	# A release is a tag, so an untagged HEAD is not one. Pushing a commit
 	# that bumps no version (a `refactor:`, a `docs:`, a `chore:`) leaves the
 	# tag where it was, and the build then derives a development version with
@@ -182,12 +182,32 @@ publish: ## Publish to PyPI, if this commit is a release (needs UV_PUBLISH_TOKEN
 	# was never meant to ship. Skipping is the honest answer: there is no
 	# release here to publish.
 	#
+	# The files come from the GitHub release that `make release` created, not
+	# from a second build, so PyPI serves the same bytes the release page
+	# does. Downloading them also keeps the build out of this target: CI runs
+	# it in the one job that can upload to PyPI, and no project code runs
+	# there.
+	#
+	# `pypi-attestations sign` writes a PEP 740 attestation beside each file,
+	# signed with the OIDC identity GitHub Actions gives the job. `uv publish`
+	# uploads a `<file>.publish.attestation` it finds beside its file, but it
+	# does not create one. `--only-group publish` installs the signer and
+	# nothing else from the lock.
+	#
+	# PyPI accepts the upload because the `tapio-py` project names this
+	# workflow as a trusted publisher, so there is no token to leak.
+	# `--trusted-publishing always` fails when the OIDC exchange fails, rather
+	# than falling back to asking for a token. Outside GitHub Actions there is
+	# no identity to sign or upload with, so this target only works in CI.
+	#
 	# --check-url makes a repeat run a no-op rather than an error: an upload
 	# that half succeeded, or a job somebody re-ran, skips the files PyPI
 	# already has instead of failing on all of them.
-	@if git describe --exact-match --tags HEAD >/dev/null 2>&1; then \
-		echo "$(UV) publish --check-url https://pypi.org/simple/"; \
-		$(UV) publish --check-url https://pypi.org/simple/; \
+	@if tag=$$(git describe --exact-match --tags HEAD 2>/dev/null); then \
+		set -ex; \
+		gh release download "$$tag" --dir dist/pypi --pattern 'tapio_py-*'; \
+		$(UV) run --only-group publish --locked pypi-attestations sign dist/pypi/*; \
+		$(UV) publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/pypi/*; \
 	else \
 		echo "HEAD is not tagged, so this commit is not a release. Nothing to publish."; \
 	fi

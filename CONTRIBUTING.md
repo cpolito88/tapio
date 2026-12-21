@@ -89,6 +89,16 @@ the patch, and anything else (`docs:`, `refactor:`, `test:`, `chore:`) moves
 nothing. Nothing in the repository holds a version number, so never write one
 by hand.
 
+A release is uploaded to PyPI by the `publish` job in CI, with trusted
+publishing, so no PyPI token is stored anywhere. Each file on PyPI carries a
+PEP 740 attestation signed by that job. To check that a file was built by this
+repository's workflow:
+
+```bash
+uvx pypi-attestations verify pypi --repository https://github.com/cpolito88/tapio \
+    pypi:tapio_py-<version>-py3-none-any.whl
+```
+
 Pull requests are squash-merged. The title becomes the commit subject on
 `main` and the body becomes its message. That means:
 
