@@ -34,6 +34,7 @@ from tapio_examples import (
     remote_ask,
     remote_spawn,
     rolling_restart,
+    shutdown_phases,
     split_brain,
     stash_on_startup,
     state_machine,
@@ -66,6 +67,7 @@ ASSERTED = {
     "remote_ask",
     "remote_spawn",
     "rolling_restart",
+    "shutdown_phases",
     "split_brain",
     "stash_on_startup",
     "state_machine",
@@ -180,6 +182,22 @@ async def test_death_watch():
         "registry: registered grace, holding 2",
         "registry: ada stopped, holding 1",
         "registry: holding ['grace']",
+    ]
+
+
+async def test_shutdown_phases():
+    with assert_no_leaked_tasks():
+        lines = await shutdown_phases.main()
+
+    # The order still open when shutdown began is filled before the order book
+    # stops, and the database it shared closes after every actor is gone.
+    assert lines == [
+        "orders: took teapot",
+        "intake: closed to new orders",
+        "orders: filled teapot",
+        "orders: none left open",
+        "orders: stopped",
+        "database: closed",
     ]
 
 

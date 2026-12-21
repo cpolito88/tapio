@@ -28,6 +28,13 @@ from tapio.actor.receptionist import (
     receptionist,
 )
 from tapio.actor.ref import ActorRef
+from tapio.actor.shutdown import (
+    AFTER_THE_TREE,
+    BEFORE_THE_TREE,
+    ShutdownPhase,
+    ShutdownTask,
+    ShutdownTasks,
+)
 from tapio.dispatch.blocking import BlockingPool
 from tapio.dispatch.dispatcher import Dispatcher
 from tapio.errors import ActorSystemTerminating, RefResolutionError
@@ -231,6 +238,9 @@ class ActorSystem:
             resolver=lambda uri, expect: self.resolve(uri, expect=expect),
         )
         self._log: ActorLogAdapter = actor_logger(self._root)
+        self._shutdown = ShutdownTasks(
+            system=name, dispatcher=dispatcher, log=self._log
+        )
         self._terminating = False
         self._terminated: asyncio.Event = asyncio.Event()
         # A guardian failure terminates the tree from a task nobody awaits.
@@ -662,6 +672,43 @@ class ActorSystem:
         self._reject_if_terminating(name)
         return self._system.spawn(behavior, name, mailbox)
 
+    def on_shutdown(self, phase: ShutdownPhase, name: str, task: ShutdownTask) -> None:
+        """Run an async task in one phase of this system's shutdown.
+
+        ```python
+        system.on_shutdown(ShutdownPhase.SERVICE_UNBIND, "http", server.close)
+        system.on_shutdown(ShutdownPhase.CLOSE_RESOURCES, "db", pool.close)
+        ```
+
+        `terminate` runs the phases in the order
+        [ShutdownPhase][tapio.actor.shutdown.ShutdownPhase] declares them, and
+        stops the actors between `BEFORE_ACTORS_STOP` and `CLOSE_RESOURCES`.
+        The tasks of one phase run at the same time. Every phase races the one
+        deadline the tree does, and a task that raises or runs out of time is
+        logged without stopping the shutdown. [tapio.actor.shutdown][] has the
+        exact rules.
+
+        Args:
+            phase: When the task runs.
+            name: What the log calls it. Unique within the phase.
+            task: Called with no arguments and awaited, such as a coroutine
+                function or a bound `close` method.
+
+        Raises:
+            ActorSystemTerminating: If shutdown has begun. A task added then
+                could miss its phase, so it is refused rather than run late or
+                not at all.
+            ValueError: If the name is empty, or the phase already has a task
+                by that name.
+        """
+        if self._terminating:
+            msg = (
+                f"cannot add the shutdown task {name!r} to {self.name}: the "
+                "system is already shutting down, so its phase may have run"
+            )
+            raise ActorSystemTerminating(msg)
+        self._shutdown.add(phase, name, task)
+
     def _reject_if_terminating(self, name: str) -> None:
         """Refuse a spawn once shutdown has begun."""
         if self._terminating:
@@ -704,25 +751,30 @@ class ActorSystem:
         return self._draining
 
     async def _drain(self) -> None:
-        """Stop the tree and the pool, then mark the system terminated.
+        """Run the shutdown phases, stop the tree and the pool, then finish.
 
         This is the actual shutdown work. It is owned by the system, not by
         whoever called `terminate`, so a cancelled caller cannot leave the
         tree half-stopped.
 
-        Every cell races one deadline taken from `shutdown_timeout`, so the
-        worst case follows that setting and not the depth of the tree. An
-        actor still stuck in a handler when the deadline passes is cancelled,
-        and the warning names it.
+        Every phase and every cell race one deadline taken from
+        `shutdown_timeout`, so the worst case follows that setting and not the
+        depth of the tree or the number of tasks. An actor or a task still
+        running when the deadline passes is cancelled, and the warning names
+        it.
         """
         deadline = (
             self._runtime.dispatcher.now()
             + self._settings.shutdown_timeout.total_seconds()
         )
+        for phase in BEFORE_THE_TREE:
+            await self._shutdown.run(phase, deadline=deadline)
         # Application actors first. The system guardian holds runtime
         # facilities that they may still be using on the way out.
         await self._user.stop(deadline)
         await self._system.stop(deadline)
+        for phase in AFTER_THE_TREE:
+            await self._shutdown.run(phase, deadline=deadline)
         # Against the same deadline as the tree. Threads are not tasks, so
         # nothing above has touched them, and a system that has terminated
         # must leave none behind.

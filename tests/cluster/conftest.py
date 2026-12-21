@@ -81,10 +81,18 @@ def remoting(port: int = 0) -> TapioSettings:
             every test wants except one that restarts a node where the
             cluster already expects it.
 
+    The shutdown deadline is short for the same reason the gossip is fast.
+    Terminating a node leaves the cluster first, and a test that ends on a view
+    that cannot converge would otherwise wait the full ten seconds for a leave
+    that cannot finish.
+
     Returns:
         The settings.
     """
-    return IsolatedTapioSettings(remote=IsolatedRemoteSettings(bind_port=port))
+    return IsolatedTapioSettings(
+        remote=IsolatedRemoteSettings(bind_port=port),
+        shutdown_timeout=timedelta(seconds=2),
+    )
 
 
 @dataclass(frozen=True, slots=True)

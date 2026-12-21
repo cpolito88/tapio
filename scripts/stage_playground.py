@@ -42,6 +42,7 @@ RUNNABLE: dict[str, str] = {
     "chat_sessions": "One actor per user",
     "order_saga": "A saga across actors",
     "graceful_shutdown": "A graceful shutdown",
+    "shutdown_phases": "Work at each step of a shutdown",
 }
 
 # Where things live, all relative to the repository root this script runs from.

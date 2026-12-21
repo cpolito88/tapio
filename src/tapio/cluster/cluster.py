@@ -25,6 +25,7 @@ from typing import Any, final
 
 from tapio.actor.events import Subscription
 from tapio.actor.ref import ActorRef
+from tapio.actor.shutdown import ShutdownPhase
 from tapio.actor.system import ActorSystem
 from tapio.cluster.daemon import DAEMON_NAME, ClusterDaemon
 from tapio.cluster.downing import DownStrategy
@@ -227,6 +228,10 @@ class Cluster:
                 address=self.address,
             )
             system.spawn_system_actor(self._management.behavior(), MANAGEMENT_NAME)
+        self._downing = downing
+        system.on_shutdown(
+            ShutdownPhase.CLUSTER_LEAVE, "cluster-leave", self._leave_on_shutdown
+        )
         self._down_watch: Subscription | None = None
         self._shutdown: asyncio.Task[None] | None = None
         if terminate_on_down:
@@ -610,6 +615,41 @@ class Cluster:
                 "about that member."
             )
             raise ClusterError(msg) from None
+
+    async def _leave_on_shutdown(self) -> None:
+        """Leave gracefully as the system shuts down, if this node is a member.
+
+        Run in the `CLUSTER_LEAVE` phase, before the actors stop. A graceful
+        leave is what moves a singleton and the routers elsewhere before this
+        node goes, where a node that just stopped would be seen as unreachable
+        and, with a downing strategy, downed. A node that never joined, or that
+        was already downed or removed, has nothing to leave. One that has left
+        already waits only for its removal, which may be done.
+
+        Leaving needs a converged view at each step. With no downing strategy,
+        an unreachable member blocks convergence until it answers, so a leave
+        started then could not finish within any deadline. It is skipped, with
+        a warning, rather than spending the whole shutdown deadline waiting.
+        With a strategy the leave is tried, since the strategy may resolve the
+        member in time. A leave that does not finish is logged rather than
+        raised, and the shutdown carries on. The shutdown deadline cancels a
+        leave that is still waiting when it passes.
+        """
+        member = self.self_member
+        if member is None or member.status in (MemberStatus.DOWN, MemberStatus.REMOVED):
+            return
+        unreachable = self.state.unreachable
+        if unreachable and self._downing is None:
+            self._system.log.warning(
+                "shutting down without leaving the cluster: %s cannot be heard "
+                "and no downing strategy is configured, so a leave could not finish",
+                ", ".join(sorted(unreachable)),
+            )
+            return
+        try:
+            await self.leave()
+        except ClusterError as error:
+            self._system.log.warning("shutting down without a full leave: %s", error)
 
     async def _until(self, status: MemberStatus, within: float) -> Member:
         """Wait for this node's own status to reach a point in the lattice.

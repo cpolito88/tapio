@@ -37,6 +37,7 @@ picks, so they need no orchestration and no second machine.
 | `death_watch` | `ctx.watch`, `Terminated`, evicting a stopped actor from a registry with no leak |
 | `escalation` | `ChildFailed`, subtree restart, and escalation reaching the guardian |
 | `graceful_shutdown` | SIGINT, bottom-up drain, `PostStop` ordering |
+| `shutdown_phases` | `system.on_shutdown`: work that runs before the tree stops, while every actor can still be asked, and after it |
 
 ### Tier 3: Patterns
 

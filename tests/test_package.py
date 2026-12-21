@@ -92,6 +92,8 @@ ACTOR_SURFACE = {
     "Routers",
     "RoutingStrategy",
     "ServiceKey",
+    "ShutdownPhase",
+    "ShutdownTask",
     "Signal",
     "SignalHandler",
     "StashBuffer",

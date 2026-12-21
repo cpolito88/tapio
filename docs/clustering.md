@@ -137,6 +137,16 @@ removal, and it is not in this release.
 Leaving does not terminate the system. Ending the process is the
 application's decision.
 
+Terminating does leave the cluster, though. A clustered system adds a task to
+the `cluster-leave` [shutdown phase](lifecycle.md#work-at-each-step-of-a-shutdown),
+so `terminate` walks the member out before any actor stops, and a singleton on
+it hands over instead of being lost with the node. The leave races the
+shutdown deadline like every other shutdown task. It is skipped, with a
+warning, when a member cannot be heard and no downing strategy is configured:
+the view cannot converge then, so a leave could not finish, and waiting would
+spend the whole deadline for nothing. The other members see this node become
+unreachable instead, the same as a crash.
+
 A leave is asked for through [leave][tapio.cluster.cluster.Cluster.leave] on
 the node itself, or through a node's
 [management port](#managing-a-cluster). It is never accepted

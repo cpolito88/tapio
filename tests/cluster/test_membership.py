@@ -6,6 +6,7 @@ every node.
 """
 
 import asyncio
+import logging
 from collections.abc import Callable
 from datetime import timedelta
 
@@ -157,6 +158,36 @@ async def test_a_graceful_leave_reaches_removed_on_every_node():
                 assert leaving.address in [
                     m.address for m in node.cluster.state.members
                 ]
+
+
+async def test_a_member_whose_system_terminates_leaves_first():
+    with assert_no_leaked_tasks():
+        async with cluster_of(3) as nodes:
+            seeds = seeds_of(nodes)
+            await asyncio.gather(*(n.cluster.join_seed_nodes(seeds) for n in nodes))
+            leaving, *staying = nodes
+
+            await leaving.system.terminate()
+
+            assert leaving.status is MemberStatus.REMOVED
+            for node in staying:
+                await eventually(_removed(node, leaving.address), within=5.0)
+
+
+async def test_a_partitioned_member_shuts_down_without_waiting_on_a_leave(caplog):
+    with assert_no_leaked_tasks():
+        async with cluster_of(3, settings=WATCHFUL) as nodes:
+            seeds = seeds_of(nodes)
+            await asyncio.gather(*(n.cluster.join_seed_nodes(seeds) for n in nodes))
+            *_, odd = nodes
+            odd.faults.partition()
+            await eventually(lambda: bool(odd.cluster.state.unreachable), within=5.0)
+
+            with caplog.at_level(logging.WARNING):
+                await asyncio.wait_for(odd.system.terminate(), timeout=1.0)
+
+            assert "shutting down without leaving the cluster" in caplog.text
+            assert odd.status is MemberStatus.UP
 
 
 async def test_leaving_something_this_node_never_joined_says_so():
