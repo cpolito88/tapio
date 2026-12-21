@@ -27,6 +27,7 @@ from tapio.actor.receptionist import (
 )
 from tapio.actor.ref import ActorRef
 from tapio.actor.router import RoundRobin, Routers, RoutingStrategy
+from tapio.actor.shutdown import ShutdownPhase, ShutdownTask
 from tapio.actor.signals import (
     ChildFailed,
     PostStop,
@@ -66,6 +67,8 @@ __all__ = [
     "Routers",
     "RoutingStrategy",
     "ServiceKey",
+    "ShutdownPhase",
+    "ShutdownTask",
     "Signal",
     "SignalHandler",
     "StashBuffer",

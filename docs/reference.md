@@ -40,6 +40,10 @@ Generated from the source, so it cannot drift from what is installed.
 
 ::: tapio.cluster.receptionist
 
+## Shutdown
+
+::: tapio.actor.shutdown
+
 ## Timers and stash
 
 ::: tapio.actor.timers.TimerScheduler

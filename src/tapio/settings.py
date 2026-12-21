@@ -424,11 +424,14 @@ class TapioSettings(BaseSettings):
     """Default deadline for `ActorRef.ask` when the call does not give one."""
 
     shutdown_timeout: _Positive = timedelta(seconds=10)
-    """One deadline for the whole tree, not a per-actor timeout.
+    """One deadline for the whole shutdown, not a per-actor timeout.
 
     Shutdown races a single clock, so worst-case shutdown time tracks this
-    value rather than depth times timeout. An actor cancelled at the deadline
-    gets one more second, shared by the whole tree, to finish its cleanup.
+    value rather than depth times timeout. The shutdown phases race the same
+    clock. An actor cancelled at the deadline gets one more second, shared by
+    the whole tree, to finish its cleanup. A shutdown task cancelled at the
+    deadline gets one second too, and so does a phase that starts after it:
+    [tapio.actor.shutdown][] has the exact rules.
     """
 
     blocking_pool_size: Annotated[int, Field(ge=1)] = 16

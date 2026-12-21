@@ -115,12 +115,49 @@ warning names its path so the slow one is identifiable rather than anonymous.
 Cancelling a handler runs its `finally` blocks, and those can await. Shutdown
 gives that cleanup one second past the deadline, shared by the whole tree. An
 actor still running after that second is abandoned: it stays cancelled, but
-`terminate` returns without it, and a second warning says so. The worst case
-is therefore `shutdown_timeout` plus one second, however the handlers clean
-up.
+`terminate` returns without it, and a second warning says so. With no
+shutdown tasks added, the worst case is therefore `shutdown_timeout` plus one
+second, however the handlers clean up.
 
-After shutdown starts, `spawn` raises `ActorSystemTerminating` and a `tell`
-becomes a dead letter. Neither is silent, and neither leaks a task.
+After shutdown starts, `spawn` raises `ActorSystemTerminating`. A `tell` still
+reaches an actor that has not stopped yet, and becomes a dead letter once it
+has. Neither is silent, and neither leaks a task.
+
+## Work at each step of a shutdown
+
+Some work on the way down belongs to no single actor: closing a listening
+socket, waiting for the requests already taken, closing a connection every
+actor shared. `system.on_shutdown(phase, name, task)` adds an async function to
+one of five named phases, and `terminate` runs them in this order:
+
+| Phase | When | Typical work |
+|---|---|---|
+| `service-unbind` | first, every actor still running | stop accepting new work |
+| `service-requests-done` | after that | wait for the work already accepted |
+| `cluster-leave` | after that | leave the cluster gracefully (the cluster adds this itself) |
+| `before-actors-stop` | last before the tree | flush what the actors hold |
+| `close-resources` | after every actor has stopped | close what the actors shared |
+
+The tasks of one phase run at the same time, and the next phase starts when
+they have all finished. In the four phases before the tree every actor is
+still alive, so a task there can `tell` or `ask` one.
+
+```python
+--8<-- "examples/tapio_examples/shutdown_phases.py"
+```
+
+The phases share the one `shutdown_timeout` deadline with the tree. A task
+still running when the deadline passes is cancelled, and the warning names it.
+A phase that only starts after the deadline still gives its tasks one second,
+so a quick close is not skipped because an earlier phase was slow. A task that
+raises is logged, and shutdown carries on with the next task and the next
+phase. Each phase can add at most two seconds past the deadline: one to wait,
+and one for a cancelled task to clean up. A failure that escalates past a guardian runs the phases too, since it
+shuts the system down the same way `terminate` does.
+
+A task is added before shutdown begins. `on_shutdown` raises
+`ActorSystemTerminating` once it has, and `ValueError` for a name that is
+empty or already used in that phase.
 
 ## Where messages go when nobody takes them
 

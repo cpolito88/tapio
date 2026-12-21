@@ -47,6 +47,7 @@ from tapio.actor.path import ActorPath
 from tapio.actor.receptionist import RECEPTIONIST_NAME, ReceptionistCommand
 from tapio.actor.ref import ActorRef
 from tapio.actor.restarts import RestartLog
+from tapio.actor.shutdown import CANCEL_GRACE
 from tapio.actor.signals import ChildFailed, PostStop, PreRestart, Signal, Terminated
 from tapio.actor.stash import StashBuffer
 from tapio.actor.supervision import Decision, SupervisorStrategy
@@ -122,17 +123,6 @@ _UID_BITS: Final = 63
 
 63 bits, so the uid stays a non-negative signed 64-bit integer for any peer
 that reads a path into one.
-"""
-
-_CANCEL_GRACE: Final = 1.0
-"""Seconds an actor cancelled at the shutdown deadline has to finish.
-
-Cancelling a handler runs its `finally` blocks and `__aexit__` methods, and
-those can await, for example to close an HTTP client. Shutdown waits this long
-past the deadline for that cleanup, once for the whole tree. A task still
-running after that is abandoned: it stays cancelled and stays the cell's, but
-`terminate` no longer waits for it. Without a bound, a handler that catches
-its cancellation and carries on would hold `terminate` forever.
 """
 
 _STOP = SupervisorStrategy.stop()
@@ -954,7 +944,7 @@ class ActorCell(Generic[T]):
         # The grace is measured from the shared deadline too, so a chain of
         # wedged actors does not get one grace per level.
         finished = await cancel_and_wait(
-            self._task, timeout=max(deadline + _CANCEL_GRACE - now(), 0.0)
+            self._task, timeout=max(deadline + CANCEL_GRACE - now(), 0.0)
         )
         if finished:
             self._log.warning(
@@ -967,7 +957,7 @@ class ActorCell(Generic[T]):
             "did not stop within the shutdown deadline while handling %s, and "
             "was still running %gs after it was cancelled; abandoned",
             handling,
-            _CANCEL_GRACE,
+            CANCEL_GRACE,
         )
 
     def abort(self) -> None:
