@@ -16,6 +16,8 @@ so that it cannot drift from a second copy here.
   either will be closed.
 - For anything larger than a bug fix, open an issue first. A design is easier
   to change before the code exists.
+- A security problem is the exception: report it privately, as
+  [SECURITY.md](SECURITY.md) describes, not in an issue.
 
 ## Setting up
 

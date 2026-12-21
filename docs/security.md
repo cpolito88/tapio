@@ -204,3 +204,12 @@ For anything beyond one machine:
   because that is what they are.
 - The management port, if one is open, on loopback or behind a sidecar, with a
   token or a client certificate the moment it is anywhere else.
+
+## Reporting a vulnerability
+
+Please report a vulnerability privately, through
+[GitHub's private vulnerability reporting](https://github.com/cpolito88/tapio/security/advisories/new),
+not in a public issue. The
+[security policy](https://github.com/cpolito88/tapio/blob/main/SECURITY.md)
+says which versions receive fixes, what is in scope, and what happens after a
+report.
