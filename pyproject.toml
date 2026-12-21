@@ -94,6 +94,14 @@ dev = [
     "python-semantic-release>=9",
     "hatch-vcs>=0.4",
 ]
+# What `make publish` signs a release with. A group of its own, outside `dev`,
+# so a contributor never installs sigstore, and the publish job installs this
+# and nothing else: no project code runs in the one job that can upload to
+# PyPI. It is still in the lock, so its pins are hashed and `make audit` scans
+# them.
+publish = [
+    "pypi-attestations>=0.0.32",
+]
 
 # examples/ is importable and type-checked, never shipped.
 [tool.uv.sources]
