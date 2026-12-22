@@ -298,6 +298,9 @@ make ci         # exactly what GitHub Actions runs
 [CONTRIBUTING.md](CONTRIBUTING.md) covers the rest: the gate, how commits
 become releases, and what a pull request needs.
 
+To report a vulnerability, follow [SECURITY.md](SECURITY.md) rather than
+opening a public issue.
+
 ## Trademark note
 
 Apache Pekko and Apache Kafka are trademarks of the Apache Software Foundation.
