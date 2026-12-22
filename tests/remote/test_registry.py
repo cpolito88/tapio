@@ -87,11 +87,15 @@ def test_registering_the_same_class_twice_under_one_key_is_harmless():
 
 
 def test_only_messages_can_be_registered():
-    with pytest.raises(MessageRegistrationError, match=r"only tapio\.Message"):
+    class Plain:
+        pass
 
-        @register_message("tests.not-a-message")
-        class Plain:  # type: ignore[type-var]
-            pass
+    # A call rather than a decorator, so the expected type error and its
+    # ignore share one line: mypy 2.5 moved where a decorator's error is
+    # reported, and the two lines of the decorated form disagreed across
+    # versions.
+    with pytest.raises(MessageRegistrationError, match=r"only tapio\.Message"):
+        register_message("tests.not-a-message")(Plain)  # type: ignore[type-var]
 
 
 def test_encoding_an_unregistered_type_says_how_to_register_it():
