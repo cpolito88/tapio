@@ -216,6 +216,10 @@ Generated from the source, so it cannot drift from what is installed.
 
 ## Mailbox and signals
 
+::: tapio.actor.mailbox.MailboxConfig
+
+::: tapio.actor.mailbox.OverflowStrategy
+
 ::: tapio.actor.mailbox.Mailbox
 
 ::: tapio.actor.signals.PostStop

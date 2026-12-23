@@ -53,4 +53,5 @@ nav:
       - When a node stops answering: unreachable.md
       - Security: security.md
   - Clustering: clustering.md
+  - Coming from Pekko: pekko.md
   - Reference: reference.md
