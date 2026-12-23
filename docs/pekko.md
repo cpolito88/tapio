@@ -107,7 +107,7 @@ actors. Where a concept exists only in classic Pekko, the row says so.
 | Cluster Sharding | not provided, and out of scope permanently |
 | Distributed Data | not provided, and out of scope permanently |
 | Persistence: event sourcing and durable state | not provided |
-| Reliable delivery: `ProducerController` and `ConsumerController` | not provided. Delivery is at-most-once, as described below |
+| Reliable delivery: `ProducerController` and `ConsumerController` | not provided. Delivery is at-most-once, as described below, and [Reliable delivery](reliable-delivery.md) shows how to build on it |
 | Distributed Publish Subscribe | not provided |
 | Streams, Connectors, HTTP, gRPC, Projections | not provided |
 
@@ -176,6 +176,7 @@ waiting for a signal that will never arrive. A resend buffer would make delivery
 at-least-once, and every receiver would then have to tolerate repeats. Only the
 application knows which of its messages are safe to repeat, so an upgrade
 belongs in its protocol, with an idempotency key or a sequence number.
+[Reliable delivery](reliable-delivery.md) shows how.
 
 **A quarantine is lifted by hand.** A peer that has been silent for
 `unreachable_after` is quarantined: its watchers are told `Terminated`, a

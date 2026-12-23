@@ -72,6 +72,7 @@ Every example here starts two systems in one process and shuts both down.
 | `partition` | both nodes alive, both cut off, both wrong about the other, and the explicit repair |
 | `remote_spawn` | `@remote_behavior`, a spawner with an allowlist, and the peer supervising its own child |
 | `worker_pool_remote` | why `offer` is not end-to-end backpressure across a link, and the credit protocol that is |
+| `reliable_delivery` | at-least-once with deduplication on an at-most-once link: idempotency keys, sequence numbers, acks and resends, through a partition and a restart |
 
 ### Tier 6: Clustering
 

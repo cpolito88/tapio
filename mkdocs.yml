@@ -51,6 +51,7 @@ nav:
   - Remoting:
       - Overview: remoting.md
       - When a node stops answering: unreachable.md
+      - Reliable delivery: reliable-delivery.md
       - Security: security.md
   - Clustering: clustering.md
   - Coming from Pekko: pekko.md
