@@ -28,6 +28,10 @@ supervision, with Pydantic models throughout.
     guessing which side to keep. [The page about it](clustering.md) says what a
     cluster does give you.
 
+A reader who knows Akka or Pekko can start with
+[Coming from Pekko](pekko.md). It maps Pekko's concepts to tapio's and lists
+the differences that are deliberate.
+
 Every code block on this site is included from a file CI checks: an example
 under `examples/` or a test under `tests/docs/`. CI runs them, except for a few
 lines on the clustering page that name hosts or certificate files no test

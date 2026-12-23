@@ -62,9 +62,9 @@ part that gets re-run. In practice: outside `setup`, or in another actor.
 ## Backoff
 
 Restarting immediately, forever, against a dependency that is down, is a busy
-loop with extra steps. `SupervisorStrategy.backoff` waits, and waits longer
-each time, with jitter so a fleet of actors that failed together does not
-retry in lockstep.
+loop with extra steps. `SupervisorStrategy.restart(backoff=Backoff(...))`
+waits, and waits longer each time, with jitter so a fleet of actors that failed
+together does not retry in lockstep.
 
 ```python
 --8<-- "examples/tapio_examples/supervision_backoff.py"
