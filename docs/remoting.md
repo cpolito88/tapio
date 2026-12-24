@@ -160,4 +160,5 @@ That is deliberate. A retry is only safe when the receiver can tolerate a
 repeat, and the library does not know which of your messages those are.
 Upgrading at-most-once to at-least-once belongs in your protocol, where an
 idempotency key or a sequence number can be attached by someone who knows what
-the message means.
+the message means. [Reliable delivery](reliable-delivery.md) shows how, with a
+runnable example.

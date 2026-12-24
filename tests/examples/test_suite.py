@@ -31,6 +31,7 @@ from tapio_examples import (
     ping_pong,
     rate_limiter,
     receptionist,
+    reliable_delivery,
     remote_ask,
     remote_spawn,
     rolling_restart,
@@ -64,6 +65,7 @@ ASSERTED = {
     "ping_pong",
     "rate_limiter",
     "receptionist",
+    "reliable_delivery",
     "remote_ask",
     "remote_spawn",
     "rolling_restart",
@@ -490,6 +492,26 @@ async def test_worker_pool_remote():
         "orders: 12 items done, and never more than 3 outstanding at one worker",
         "orders: the grant is the backpressure; offer would have waited on "
         "this node's outbound buffer instead",
+    ]
+
+
+async def test_reliable_delivery():
+    with assert_no_leaked_tasks():
+        lines = await reliable_delivery.main()
+
+    # Charge-2 is resent while the ledger is still writing it, charge-3 waits
+    # out a partition and charge-4 a restart. The balance is the sum of the
+    # four amounts, so every repeat was recognised by its key.
+    assert lines == [
+        "orders: charge-1 acked, balance 10",
+        "orders: charge-2 acked after resending it, balance 30",
+        "ledger: balance 30, so charge-2 was applied once however many copies arrived",
+        "orders: lost the ledger with charge-3 unacked, holding it",
+        "orders: reconnected and resent charge-3, balance 60",
+        "orders: the ledger stopped, and charge-4 is held until it is back",
+        "ledger: back at the same address, as a new incarnation",
+        "orders: resent charge-4 to the new ledger, balance 100",
+        "ledger: 4 charges, each applied once, balance 100",
     ]
 
 
