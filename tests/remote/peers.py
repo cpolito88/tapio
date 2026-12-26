@@ -52,6 +52,14 @@ class Tick(Message):
     n: int
 
 
+@register_message("tests.remote.blob")
+class Blob(Message):
+    """A numbered message with a body, for filling socket buffers."""
+
+    n: int
+    data: str
+
+
 class Unregistered(Message):
     """A message with no wire key, so it cannot be encoded."""
 
@@ -131,6 +139,16 @@ def counting(seen: list[int]) -> Behavior[Tick]:
         return Behaviors.same()
 
     return Behaviors.receive_message(on_message, msg_type=Tick)
+
+
+def collecting_blobs(seen: list[int]) -> Behavior[Blob]:
+    """A behavior that writes down the number of every blob."""
+
+    async def on_message(message: Blob) -> Behavior[Blob]:
+        seen.append(message.n)
+        return Behaviors.same()
+
+    return Behaviors.receive_message(on_message, msg_type=Blob)
 
 
 def relaying(target: ActorRef[Ping], seen: list[int]) -> Behavior[Tick]:

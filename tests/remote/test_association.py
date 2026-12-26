@@ -39,6 +39,7 @@ from tapio.testkit import (
 from tests.failures import eventually
 from tests.remote.peers import (
     GHOST,
+    Blob,
     Ping,
     Pong,
     RecordingLink,
@@ -46,6 +47,7 @@ from tests.remote.peers import (
     Unregistered,
     buggy_reads,
     collecting,
+    collecting_blobs,
     counting,
     dial,
     echoing,
@@ -1589,3 +1591,106 @@ async def test_a_heartbeat_that_meets_a_full_mailbox_is_not_a_dead_letter():
         finally:
             await one.terminate()
             await two.terminate()
+
+
+async def test_two_backlogs_larger_than_the_socket_buffers_both_arrive(
+    alpha: ActorSystem, beta: ActorSystem
+):
+    # Each end holds about 10 MB when the link comes up. An end that flushes
+    # before it reads waits for the other to read, and the two deadlock.
+    here: list[int] = []
+    there: list[int] = []
+    to_beta = await alpha.resolve(
+        uri(beta, beta.spawn(collecting_blobs(there), "sink")), expect=Blob
+    )
+    to_alpha = await beta.resolve(
+        uri(alpha, alpha.spawn(collecting_blobs(here), "sink")), expect=Blob
+    )
+    letters: list[DeadLetter] = []
+    alpha.dead_letters.subscribe(letters.append)
+    beta.dead_letters.subscribe(letters.append)
+
+    for n in range(100):
+        to_beta.tell(Blob(n=n, data="x" * 100_000))
+        to_alpha.tell(Blob(n=n, data="x" * 100_000))
+
+    await eventually(lambda: len(here) == len(there) == 100, within=8.0)
+    assert here == there == list(range(100))
+    assert letters == []
+
+
+async def test_a_flush_slower_than_the_silence_window_keeps_a_peer_that_heartbeats():
+    with assert_no_leaked_tasks():
+        async with two_nodes() as nodes:
+            seen: list[int] = []
+            unreachable: list[PeerUnreachable] = []
+            nodes.alpha.events.subscribe(PeerUnreachable, unreachable.append)
+            ref = await nodes.alpha.resolve(
+                uri(nodes.beta, nodes.beta.spawn(counting(seen), "worker")),
+                expect=Tick,
+            )
+            # 60 frames at 10 ms each take twice the 300 ms window.
+            nodes.alpha_faults.delay(0.01)
+
+            for n in range(60):
+                ref.tell(Tick(n=n))
+
+            await eventually(lambda: seen == list(range(60)), within=5.0)
+            assert unreachable == []
+
+
+async def test_a_peer_that_heartbeats_but_never_reads_a_flush_is_given_up_on():
+    with assert_no_leaked_tasks():
+        one = ActorSystem(
+            "alpha",
+            remoting(
+                unreachable_after=timedelta(milliseconds=300),
+                handshake_timeout=timedelta(milliseconds=200),
+                heartbeat_interval=timedelta(milliseconds=50),
+            ),
+        )
+        two = ActorSystem("beta", remoting(heartbeat_interval=timedelta(seconds=0.02)))
+        try:
+            assert one.remote is not None
+            one.remote.set_link_filter(stalled_writes())
+            letters: list[DeadLetter] = []
+            one.dead_letters.subscribe(letters.append)
+            remote = await one.resolve(
+                uri(two, two.spawn(counting([]), "ticker")), expect=Tick
+            )
+
+            remote.tell(Tick(n=1))
+            remote.tell(Tick(n=2))
+
+            await eventually(lambda: len(letters) == 2, within=5.0)
+            assert "accepted no bytes" in (letters[0].detail or "")
+            assert one.remote.is_quarantined(two.address)
+        finally:
+            await one.terminate()
+            await two.terminate()
+
+
+async def test_a_read_that_fails_ends_a_flush_that_is_parked(beta: ActorSystem):
+    # The write budget is 60 s here, so only the failed read can end this.
+    one = ActorSystem("alpha", remoting(unreachable_after=timedelta(seconds=60)))
+    try:
+        assert one.remote is not None
+        stalled, buggy = stalled_writes(), buggy_reads()
+        one.remote.set_link_filter(
+            lambda link: buggy(stalled(link))  # type: ignore[arg-type]
+        )
+        letters: list[DeadLetter] = []
+        one.dead_letters.subscribe(letters.append)
+        remote = await one.resolve(
+            uri(beta, beta.spawn(counting([]), "ticker")), expect=Tick
+        )
+
+        remote.tell(Tick(n=1))
+
+        await eventually(lambda: [x.message for x in letters] == [Tick(n=1)])
+        # The flush reports its frame before the association has stopped.
+        await eventually(
+            lambda: one.remote.associations == ()  # type: ignore[union-attr]
+        )
+    finally:
+        await one.terminate()
