@@ -1067,8 +1067,7 @@ async def test_watching_through_a_closing_association_is_answered_at_once():
     host = _RecordingHost()
     peer = Address.parse("tapio://peer@127.0.0.1:2551")
     association = Association(host=host, peer=peer, initiator=peer)  # type: ignore[arg-type]
-    association.bind(object())  # type: ignore[arg-type]
-    association._closing = True
+    association.close("the link is over")
 
     watcher = _RecordingWatcher()
     watchee = ActorPath.root("peer").child("user").child("worker", uid=1)

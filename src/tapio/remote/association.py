@@ -18,9 +18,9 @@ That is not an improvement, only a different trade-off, and it would oblige
 every receiving actor to be idempotent. That belongs in the user's protocol,
 where they know what is safe to repeat.
 
-An association also holds the death watches that cross it, in both
-directions: the local watchers of actors over there, and the local actors
-watched from over there. Both sets end when the association does. Watchers of
+The death watches that cross an association, in both directions, are kept in
+[tapio.remote.watches][]. They end when the association is closed, and that is
+when the verdict is reached, not when the actor gets to stop. Watchers of
 a peer that went away are told `Terminated`, which is the one signal in the
 library that can be wrong, and [tapio.remote.failure][] says why there is no
 better answer available to a single node.
@@ -28,7 +28,7 @@ better answer available to a single node.
 
 import asyncio
 from collections import deque
-from typing import Any, Protocol, TypeAlias
+from typing import Protocol, TypeAlias
 
 from pydantic import ValidationError
 
@@ -45,7 +45,7 @@ from tapio.actor.path import ActorPath
 from tapio.actor.ref import ActorRef
 from tapio.actor.signals import PostStop, Signal
 from tapio.actor.timers import TimerScheduler
-from tapio.actor.watch import Watcher, WatchTarget
+from tapio.actor.watch import Watcher
 from tapio.dispatch.dispatcher import Dispatcher
 from tapio.dispatch.tasks import cancel_and_wait
 from tapio.errors import (
@@ -58,7 +58,7 @@ from tapio.errors import (
 from tapio.logging import runtime_logger
 from tapio.message import Message
 from tapio.remote.address import Address
-from tapio.remote.codec import UndecodableFrame, format_target, parse_target
+from tapio.remote.codec import UndecodableFrame
 from tapio.remote.failure import (
     DeadlineDetector,
     DownAlone,
@@ -83,6 +83,7 @@ from tapio.remote.transport import (
     is_link_frame,
     link_body,
 )
+from tapio.remote.watches import LinkWatches, WatchHost
 from tapio.settings import RemoteSettings
 
 __all__ = [
@@ -192,13 +193,8 @@ AssociationMessage: TypeAlias = Outbound | LinkOut | Beat | Close
 """Everything an association actor accepts. None of it is user traffic."""
 
 
-class AssociationHost(Protocol):
+class AssociationHost(WatchHost, Protocol):
     """What an association needs from the endpoint that owns it."""
-
-    @property
-    def address(self) -> Address:
-        """This system's canonical address, which peers dial and refs write."""
-        ...
 
     @property
     def uid(self) -> int:
@@ -247,14 +243,6 @@ class AssociationHost(Protocol):
         """
         ...
 
-    def lookup(self, path: ActorPath) -> ActorRef[Any] | None:
-        """Find a live local actor by path and incarnation uid, for a watch."""
-        ...
-
-    def peer_ref(self, peer: Address, path: ActorPath) -> ActorRef[Any]:
-        """Build a ref to an actor on a peer, to name it in a `Terminated`."""
-        ...
-
     def quarantine(self, peer: Address, detail: str) -> None:
         """Freeze an address: nothing sent, nothing dialled, until told otherwise."""
         ...
@@ -292,8 +280,7 @@ class Association:
         "_ref",
         "_retiring",
         "_uid",
-        "_watched_here",
-        "_watching_there",
+        "_watches",
     )
 
     def __init__(
@@ -332,14 +319,9 @@ class Association:
             started_at=host.dispatcher.now(),
         )
         self._decider: DownDecider = DownAlone()
-        # Both directions of every death watch that crosses this link. The
-        # first holds local watchers of actors on the peer, and the second
-        # holds the watchers this system registered on its own actors for the
-        # peer. Neither may outlive the association, or a stopped link would
-        # leave watchers on live cells and watchers waiting on a signal that
-        # nothing is left to send.
-        self._watching_there: dict[ActorPath, dict[ActorPath, Watcher]] = {}
-        self._watched_here: dict[tuple[ActorPath, str], _PeerWatcher] = {}
+        # Kept apart from the link, because a watch outlives a socket that is
+        # swapped and ends when this association gives up on the peer.
+        self._watches = LinkWatches(host=host, peer=peer, write=self._write_link)
         self._ready: asyncio.Future[None] = host.dispatcher.loop.create_future()
         # Who owes a close on which socket, which is the whole of the question
         # ownership used to be spread over four fields to answer. `_handle` is
@@ -387,12 +369,12 @@ class Association:
         Exposed for the same reason a cell exposes its watchers: a test has to
         be able to assert that the watch was released.
         """
-        return tuple(self._watching_there)
+        return self._watches.watching
 
     @property
     def watched(self) -> tuple[ActorPath, ...]:
         """The local actors the peer is watching, one entry per watch."""
-        return tuple(watchee for watchee, _ in self._watched_here)
+        return self._watches.watched
 
     def bind(self, ref: ActorRef[AssociationMessage]) -> None:
         """Take the ref to the actor that owns this association."""
@@ -494,57 +476,16 @@ class Association:
             watcher: What to tell when it stops, or when the peer goes out of
                 reach, which from here look the same.
         """
-        if self._closing:
-            watcher.notify_unreachable(
-                self._host.peer_ref(self._peer, watchee),
-                f"the association with {self._peer} had already ended",
-            )
-            return
-        self._watching_there.setdefault(watchee, {})[watcher.path] = watcher
-        # A frame that cannot be queued, now or later while a link comes up,
-        # answers this watcher at once. See `_lose_link_frame`.
-        self._write_link(
-            Watch(
-                watchee=format_target(watchee),
-                watcher=format_target(watcher.path),
-            ),
-            watchee=watchee,
-            watcher=watcher.path,
-        )
+        self._watches.watch(watchee, watcher)
 
     def unwatch(self, watchee: ActorPath, watcher: Watcher) -> None:
-        """Withdraw a watch on an actor over there.
-
-        Harmless if there was none. It does not retract a `Terminated` that is
-        already on its way, since by then it is as true as it was going to be.
+        """Withdraw a watch on an actor over there. Harmless if there was none.
 
         Args:
             watchee: The actor over there.
             watcher: Who was watching.
         """
-        if not self._forget_watch(watchee, watcher):
-            return
-        if self._closing:
-            return
-        self._write_link(
-            Unwatch(
-                watchee=format_target(watchee),
-                watcher=format_target(watcher.path),
-            )
-        )
-
-    def _forget_watch(self, watchee: ActorPath, watcher: Watcher) -> bool:
-        """Drop one local watcher of an actor over there.
-
-        Returns:
-            Whether there was one to drop.
-        """
-        watchers = self._watching_there.get(watchee)
-        if watchers is None or watchers.pop(watcher.path, None) is None:
-            return False
-        if not watchers:
-            del self._watching_there[watchee]
-        return True
+        self._watches.unwatch(watchee, watcher)
 
     def adopt(self, link: Link, uid: int) -> None:
         """Take over a link the peer opened, in place of the one in hand.
@@ -611,6 +552,10 @@ class Association:
     def close(self, detail: str) -> None:
         """Ask this association to stop, through its own behavior.
 
+        The watches end and the peer is reported unreachable before this
+        returns. The frames that never left and the socket are dealt with when
+        the actor stops, which can be later.
+
         Args:
             detail: Why, for the log and the dead letters that follow.
         """
@@ -639,6 +584,7 @@ class Association:
                     "its next turn",
                     self._peer,
                 )
+        self._settle()
 
     async def detach(self) -> None:
         """Close the link when this association's actor never got to stop.
@@ -655,6 +601,7 @@ class Association:
         self._closing = True
         self._linked.set()
         self._fail_ready("the association stopped")
+        self._settle()
         try:
             await self._close_sockets()
         finally:
@@ -735,13 +682,9 @@ class Association:
             return
         if out.watchee is None or out.watcher is None:
             return
-        watcher = self._watching_there.get(out.watchee, {}).get(out.watcher)
-        if watcher is None:
-            # Unwatched, or answered, while the frame waited.
-            return
-        self._forget_watch(out.watchee, watcher)
-        watcher.notify_unreachable(
-            self._host.peer_ref(self._peer, out.watchee),
+        self._watches.abandon(
+            out.watchee,
+            out.watcher,
             f"the watch on {out.watchee} could not be sent to {self._peer}: {why}",
         )
 
@@ -1230,11 +1173,11 @@ class Association:
                 case "heartbeat":
                     return
                 case "watch":
-                    self._on_watch(Watch.model_validate(body))
+                    self._watches.on_watch(Watch.model_validate(body))
                 case "unwatch":
-                    self._on_unwatch(Unwatch.model_validate(body))
+                    self._watches.on_unwatch(Unwatch.model_validate(body))
                 case "terminated":
-                    self._on_terminated(WatcheeTerminated.model_validate(body))
+                    self._watches.on_terminated(WatcheeTerminated.model_validate(body))
                 case _:
                     _log.debug("ignoring a %r link frame from %s", kind, self._peer)
         except (ValidationError, ValueError, MessageDecodingError) as error:
@@ -1247,59 +1190,6 @@ class Association:
             _log.warning(
                 "ignoring a malformed %r frame from %s: %s", kind, self._peer, error
             )
-
-    def _on_watch(self, request: Watch) -> None:
-        """Register a peer's watch on one of this system's actors."""
-        watchee = parse_target(self._host.address.system, request.watchee)
-        ref = self._host.lookup(watchee)
-        target = ref.watch_target() if ref is not None else None
-        if target is None or not target.is_alive:
-            # Nothing there, or a uid whose incarnation is over. Answering at
-            # once is what makes watching a stopped actor the same call as
-            # watching a live one.
-            self._write_link(
-                WatcheeTerminated(watchee=request.watchee, watcher=request.watcher)
-            )
-            return
-        key = (watchee, request.watcher)
-        if key in self._watched_here:
-            return
-        proxy = _PeerWatcher(
-            association=self,
-            target=target,
-            watchee=watchee,
-            watcher=parse_target(self._peer.system, request.watcher),
-            reply_to=request.watcher,
-        )
-        self._watched_here[key] = proxy
-        target.add_watcher(proxy)
-
-    def _on_unwatch(self, request: Unwatch) -> None:
-        """Withdraw a peer's watch on one of this system's actors."""
-        watchee = parse_target(self._host.address.system, request.watchee)
-        proxy = self._watched_here.pop((watchee, request.watcher), None)
-        if proxy is not None:
-            proxy.release()
-
-    def _on_terminated(self, report: WatcheeTerminated) -> None:
-        """Tell the local watchers that an actor on the peer has stopped."""
-        watchee = parse_target(self._peer.system, report.watchee)
-        watchers = self._watching_there.pop(watchee, {})
-        ref = self._host.peer_ref(self._peer, watchee)
-        for watcher in list(watchers.values()):
-            watcher.notify_terminated(ref)
-
-    def report_terminated(self, watchee: ActorPath, watcher: str) -> None:
-        """Tell the peer that one of this system's actors has stopped.
-
-        Args:
-            watchee: The actor that stopped, in this system's path space.
-            watcher: The peer's watcher path, exactly as the peer wrote it.
-        """
-        self._watched_here.pop((watchee, watcher), None)
-        self._write_link(
-            WatcheeTerminated(watchee=format_target(watchee), watcher=watcher)
-        )
 
     async def _release(self) -> None:
         """Account for what is left, then cancel the reader and close the link.
@@ -1329,7 +1219,7 @@ class Association:
                         f"the association with {self._peer} stopped before it left"
                     ),
                 )
-        self._end_watches()
+        self._settle()
         self._host.forget(self)
         await self._close_sockets()
 
@@ -1359,24 +1249,20 @@ class Association:
         if retiring is not None:
             await retiring.close()
 
-    def _end_watches(self) -> None:
-        """Release both sides of every watch that crossed this link.
+    def _settle(self) -> None:
+        """End the watches and say that the peer is out of reach, once.
 
-        Local watchers are told the actor they were watching is beyond reach.
-        That may be false: the peer could be alive on the other side of a
-        partition. It is still the only answer a single node can give, and
-        saying nothing would leave a supervisor waiting forever on a signal
-        that is not coming.
+        Called when the verdict is reached, not when the actor gets to stop.
+        The two can be a whole `unreachable_after` apart, when the actor is
+        parked in a write. The endpoint accepts a new link from the peer in
+        between, and an unreachable event published after that link's
+        [PeerReachable][tapio.remote.failure.PeerReachable] would be false,
+        with nothing left to take it back.
         """
-        for proxy in list(self._watched_here.values()):
-            proxy.release()
-        self._watched_here.clear()
-        watching, self._watching_there = self._watching_there, {}
+        if self._watches.is_settled:
+            return
         detail = f"the association with {self._peer} ended"
-        for watchee, watchers in watching.items():
-            ref = self._host.peer_ref(self._peer, watchee)
-            for watcher in list(watchers.values()):
-                watcher.notify_unreachable(ref, detail)
+        self._watches.settle(detail)
         if self._host.is_closing:
             # This system is going away. That the peer cannot be reached from
             # a system that no longer exists is not news about the peer.
@@ -1425,70 +1311,3 @@ class Association:
         elif self._closing:
             state = "closing"
         return f"Association({str(self._peer)!r}, {state})"
-
-
-class _PeerWatcher:
-    """A watch a peer holds on one of this system's actors.
-
-    It stands in the cell's watcher map exactly as a local watcher does, and
-    turns the death it is told about into a frame. Keyed by the peer's address
-    and its own watcher path, so two peers watching the same actor are two
-    watchers even when they share a system name, and one peer watching twice
-    is one.
-    """
-
-    __slots__ = ("_association", "_reply_to", "_target", "_watchee", "_watcher")
-
-    def __init__(
-        self,
-        *,
-        association: Association,
-        target: WatchTarget,
-        watchee: ActorPath,
-        watcher: ActorPath,
-        reply_to: str,
-    ) -> None:
-        """Bind a proxy to the watch it stands for.
-
-        Args:
-            association: The link to report over.
-            target: The local actor being watched, so the watch can be undone.
-            watchee: That actor's path, as the report names it.
-            watcher: The peer's watcher path, which is this proxy's key.
-            reply_to: The peer's watcher path exactly as the peer wrote it,
-                since that is what it expects to see come back.
-        """
-        self._association = association
-        self._target = target
-        self._watchee = watchee
-        self._watcher = watcher
-        self._reply_to = reply_to
-
-    @property
-    def address(self) -> Address:
-        """The peer the watcher runs on, which is half of this proxy's key."""
-        return self._association.peer
-
-    @property
-    def path(self) -> ActorPath:
-        """The peer's watcher path, which is the other half of the key."""
-        return self._watcher
-
-    def notify_terminated(self, ref: ActorRef[Any]) -> None:
-        """Report the death across the link."""
-        self._association.report_terminated(self._watchee, self._reply_to)
-
-    def notify_unreachable(self, ref: ActorRef[Any], detail: str) -> None:
-        """Do nothing, because this watcher is on a local actor.
-
-        A local actor never becomes unreachable to the system running it. The
-        method exists so that a proxy is a `Watcher` like any other.
-        """
-
-    def release(self) -> None:
-        """Stop watching, because the watch or the link is over."""
-        self._target.remove_watcher(self)
-
-    def __repr__(self) -> str:
-        """Render both ends of the watch this proxy stands for."""
-        return f"_PeerWatcher({str(self._watchee)!r}, for {str(self._watcher)!r})"
