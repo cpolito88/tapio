@@ -9,7 +9,7 @@ import asyncio
 
 from tapio import Behavior, Behaviors, DeadLetter, Message, Routers, register_message
 from tapio.actor import ActorRef
-from tapio.cluster import MemberStatus
+from tapio.cluster import Member, MemberRemoved, MemberStatus
 from tapio.testkit import assert_no_leaked_tasks
 from tests.cluster.conftest import QUICK, cluster_of, seeds_of
 from tests.failures import eventually
@@ -121,6 +121,39 @@ async def test_a_group_router_drops_a_removed_member():
             async with asyncio.timeout(10):
                 while not await batch_avoids(gone):
                     pass
+
+
+async def test_a_group_router_keeps_a_member_whose_old_incarnation_is_removed():
+    counts: dict[str, int] = {}
+    with assert_no_leaked_tasks():
+        async with cluster_of(1, settings=WORKERS) as nodes:
+            await joined(nodes)
+            publish_workers(nodes, counts)
+            (node,) = nodes
+            router = node.system.spawn(
+                Routers.group(Job, role="worker", path="/user/worker"),
+                name="router",
+            )
+            async with asyncio.timeout(10):
+                while not counts:
+                    router.tell(Job())
+                    await asyncio.sleep(0.02)
+            await asyncio.sleep(0.05)
+            before = counts[node.address]
+
+            router.tell(
+                MemberRemoved(
+                    member=Member(
+                        address=node.address,
+                        uid=node.member.uid + 1,
+                        roles=node.member.roles,
+                        status=MemberStatus.REMOVED,
+                    )
+                )
+            )
+            router.tell(Job())
+
+            await eventually(lambda: counts[node.address] == before + 1)
 
 
 def stoppable(counts: dict[str, int], name: str) -> Behavior[Job]:

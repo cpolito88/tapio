@@ -172,11 +172,9 @@ class _Manager:
         self._address = ""
         self._daemon: ActorRef[Any] | None = None
         # The role members this node has seen up and not seen removed, by
-        # address. A member that restarts at the same address is never reported
-        # removed as its old incarnation, since events follow the newest
-        # incarnation at each address, so the newcomer's MemberUp has to
-        # replace the old one. Keyed by member key, the old incarnation stayed
-        # oldest for ever, at an address nobody would start the instance for.
+        # address. A member that restarts at the same address is one host, so
+        # the newcomer's MemberUp replaces the old incarnation if that is still
+        # here, and a removal counts only for the incarnation that is held.
         self._hosts: dict[str, Member] = {}
         # Addresses of hosts on their way out. They still count as the oldest,
         # so no successor starts before they are removed, but they host

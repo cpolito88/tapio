@@ -10,6 +10,8 @@ or if the successor started beside a host that was still running it.
 
 import asyncio
 
+import pytest
+
 from tapio import Behavior, Behaviors, Message
 from tapio.actor import ActorContext, Signal
 from tapio.actor.signals import PostStop
@@ -175,9 +177,8 @@ def managed(probe: Probe, node: Node) -> None:
 
 
 async def test_a_singleton_survives_its_host_restarting_at_the_same_address():
-    # Events follow the newest incarnation at an address, so the old host is
-    # never reported removed. Keyed by incarnation, it stayed the oldest for
-    # ever, at an address no manager would start the instance for.
+    # The old host must not stay the oldest once another process answers at its
+    # address, since no manager would start the instance for it.
     probe = Probe()
     with assert_no_leaked_tasks():
         async with cluster_of(3) as nodes:
@@ -193,6 +194,34 @@ async def test_a_singleton_survives_its_host_restarting_at_the_same_address():
                 managed(probe, again)
 
                 await eventually(lambda: probe.running == {second.address}, within=10.0)
+
+
+async def test_a_singleton_moves_when_a_host_that_restarted_once_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    probe = Probe()
+    with assert_no_leaked_tasks():
+        async with cluster_of(3) as nodes:
+            seed, host, successor = nodes
+            await joined((seed, host))
+            await host.system.terminate()
+            # The removed incarnation outranks the live one when its uid is
+            # higher. Uids are random, so the replacement draws a short one.
+            monkeypatch.setattr("tapio.actor.system._UID_BITS", 16)
+            async with replacement_for(host) as again:
+                assert again.system.uid < host.system.uid
+                await joined((again,), seeds=[seed.address])
+                await joined((successor,), seeds=[seed.address])
+                for node in (again, successor):
+                    managed(probe, node)
+                await seed.cluster.leave()
+                await eventually(lambda: probe.running == {again.address}, within=5.0)
+
+                await again.system.terminate()
+
+                await eventually(
+                    lambda: probe.running == {successor.address}, within=5.0
+                )
 
 
 async def test_a_late_manager_never_runs_a_second_instance_while_learning_the_oldest():

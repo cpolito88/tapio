@@ -79,6 +79,11 @@ class MemberRemoved(ClusterEvent):
     A member that leaves gracefully and one that is downed both end here, since
     what a subscriber does about a member that is no longer part of the cluster
     is the same either way.
+
+    Sent once for each incarnation. When a node restarts at the same address,
+    the removal of the old incarnation is reported under the old uid, so a
+    subscriber that keeps one member per address compares `member.uid` before
+    it drops one.
     """
 
     member: Member

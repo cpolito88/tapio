@@ -174,6 +174,33 @@ async def test_a_member_whose_system_terminates_leaves_first():
                 await eventually(_removed(node, leaving.address), within=5.0)
 
 
+async def test_every_member_may_leave_at_once():
+    with assert_no_leaked_tasks():
+        async with cluster_of(3) as nodes:
+            seeds = seeds_of(nodes)
+            await asyncio.gather(*(n.cluster.join_seed_nodes(seeds) for n in nodes))
+
+            # The leader is removed with the others and stops, so it has to
+            # tell them first. A leave that is not told raises at the timeout.
+            await asyncio.gather(
+                *(n.cluster.leave(timeout=timedelta(seconds=5)) for n in nodes)
+            )
+
+            assert {n.status for n in nodes} == {MemberStatus.REMOVED}
+
+
+async def test_every_system_may_terminate_at_once():
+    with assert_no_leaked_tasks():
+        async with cluster_of(3) as nodes:
+            seeds = seeds_of(nodes)
+            await asyncio.gather(*(n.cluster.join_seed_nodes(seeds) for n in nodes))
+
+            await asyncio.gather(*(n.system.terminate() for n in nodes))
+
+            # A node that spent its shutdown deadline waiting is still exiting.
+            assert {n.status for n in nodes} == {MemberStatus.REMOVED}
+
+
 async def test_a_partitioned_member_shuts_down_without_waiting_on_a_leave(caplog):
     with assert_no_leaked_tasks():
         async with cluster_of(3, settings=WATCHFUL) as nodes:
