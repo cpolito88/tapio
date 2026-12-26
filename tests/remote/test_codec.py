@@ -6,10 +6,24 @@ instead of a link. Everything a peer can get wrong is decided in
 """
 
 import asyncio
+import math
 from collections.abc import AsyncIterator
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
+from typing import Any
 
 import pytest
-from pydantic import field_validator
+from hypothesis import given
+from hypothesis import strategies as st
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    Json,
+    computed_field,
+    field_validator,
+)
 
 from tapio import Message
 from tapio.actor import (
@@ -23,6 +37,7 @@ from tapio.actor import (
     MailboxConfig,
     OverflowStrategy,
 )
+from tapio.actor.dead_letters import DeadLetterOffice
 from tapio.errors import (
     FrameTooLargeError,
     MessageDecodingError,
@@ -36,6 +51,7 @@ from tapio.remote.codec import (
     decode,
     encode,
     frame_length,
+    receive_frame,
 )
 from tapio.remote.protocol import PROTOCOL_VERSION
 from tapio.remote.registry import register_message
@@ -45,6 +61,7 @@ from tapio.testkit import (
     IsolatedTapioSettings,
     assert_no_leaked_tasks,
 )
+from tapio.validation import resolve_validator
 from tests.failures import eventually
 
 
@@ -334,6 +351,144 @@ async def test_a_message_off_the_wire_equals_what_was_sent_without_being_it(
     await eventually(lambda: len(seen) == 1)
     assert seen[0] == sent
     assert seen[0] is not sent
+
+
+class Tone(Enum):
+    LOUD = "loud"
+    QUIET = "quiet"
+
+
+class Detail(Message):
+    """A message held inside another, with an alias of its own."""
+
+    weight: float = Field(default=0.0, alias="w")
+
+
+class Plain(BaseModel):
+    """A model that is not a message, with an alias."""
+
+    size: int = Field(default=0, alias="s")
+
+
+@register_message()
+class Kinds(Message):
+    """One field of each kind that has to survive the trip."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    required: int = Field(alias="req")
+    read_as: int = Field(default=0, validation_alias="readAs")
+    written_as: int = Field(default=0, serialization_alias="writtenAs")
+    ratio: float = 0.0
+    limit: float | None = None
+    text: str = ""
+    tone: Tone = Tone.QUIET
+    at: datetime | None = None
+    price: Decimal = Decimal(0)
+    names: frozenset[str] = frozenset()
+    counts: dict[int, float] = Field(default_factory=dict)
+    pair: tuple[int, str] = (0, "")
+    detail: Detail = Detail()
+    details: tuple[Detail, ...] = ()
+    plain: Plain = Plain()
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def double(self) -> int:
+        return self.required * 2
+
+
+@register_message()
+class Parsed(Message):
+    """A field that is read from a string and held as what was in it."""
+
+    counts: Json[dict[str, int]]
+
+
+class _Reader:
+    """A reading system reduced to the one actor that takes what arrives."""
+
+    def __init__(self) -> None:
+        self.address = Address(system="beta")
+        self.received: list[Message] = []
+
+    def resolve_path(self, address: Address, path: ActorPath) -> ActorRef[Any]:
+        return _Collector(path, self.received)
+
+
+class _Collector(ActorRef[Any]):
+    def __init__(self, path: ActorPath, received: list[Message]) -> None:
+        super().__init__(path)
+        self._received = received
+
+    def tell(self, message: Message) -> None:
+        self._received.append(message)
+
+
+class _NoLetters(DeadLetterOffice):
+    """Fails the test with the reason, where a system would publish it."""
+
+    def __init__(self) -> None:
+        pass
+
+    def publish(self, *args: Any, detail: str | None = None, **kwargs: Any) -> None:
+        raise AssertionError(detail)
+
+
+def _across(message: Message) -> list[Message]:
+    """Write a message to a frame, and return what a peer reads from it."""
+    reader = _Reader()
+    receive_frame(
+        encode(message, to=ActorPath.root("beta").child("sink")),
+        context=reader,
+        dead_letters=_NoLetters(),
+    )
+    return reader.received
+
+
+_FLOATS = st.floats(allow_nan=False)
+_DETAILS = st.builds(Detail, w=_FLOATS)
+
+
+@given(
+    st.builds(
+        Kinds,
+        req=st.integers(),
+        readAs=st.integers(),
+        written_as=st.integers(),
+        ratio=_FLOATS,
+        limit=st.none() | _FLOATS,
+        text=st.text(),
+        tone=st.sampled_from(Tone),
+        at=st.none() | st.datetimes(),
+        price=st.decimals(allow_nan=False, allow_infinity=False),
+        names=st.frozensets(st.text()),
+        counts=st.dictionaries(st.integers(), _FLOATS),
+        pair=st.tuples(st.integers(), st.text()),
+        detail=_DETAILS,
+        details=st.lists(_DETAILS).map(tuple),
+        plain=st.builds(Plain, s=st.integers()),
+    )
+)
+def test_every_kind_of_field_arrives_as_it_was_sent(sent: Kinds):
+    # A local actor accepts it too.
+    resolve_validator(msg_type=Kinds, settings=IsolatedTapioSettings())(sent)
+    assert _across(sent) == [sent]
+
+
+def test_a_nan_arrives_as_a_nan():
+    (received,) = _across(Kinds(req=1, ratio=math.nan, limit=math.nan))
+
+    assert isinstance(received, Kinds)
+    assert math.isnan(received.ratio)
+    assert received.limit is not None
+    assert math.isnan(received.limit)
+
+
+def test_a_json_field_arrives_as_it_was_sent():
+    sent = Parsed(counts='{"a": 1}')  # type: ignore[arg-type]
+
+    assert _across(sent) == [sent]
 
 
 async def test_a_ref_for_the_reading_system_resolves_to_the_live_local_ref(

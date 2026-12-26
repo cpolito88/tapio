@@ -116,7 +116,8 @@ def _as_arguments(value: object) -> dict[str, Any]:
     key naming it has been checked.
     """
     if isinstance(value, Message):
-        return value.model_dump(mode="json")
+        # By field name and round-trip, for the reasons the codec gives.
+        return value.model_dump(mode="json", by_alias=False, round_trip=True)
     if isinstance(value, dict) and all(isinstance(key, str) for key in value):
         return dict(value)
     msg = (
@@ -276,7 +277,9 @@ class RemoteFactory:
         Raises:
             pydantic.ValidationError: If the object does not satisfy it.
         """
-        return self.args_type.model_validate(args)
+        # A model was dumped by field name. A JSON object somebody wrote by
+        # hand may use the aliases, so both are read.
+        return self.args_type.model_validate(args, by_alias=True, by_name=True)
 
 
 _BY_KEY: dict[str, RemoteFactory] = {}

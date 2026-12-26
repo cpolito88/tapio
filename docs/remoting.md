@@ -24,6 +24,17 @@ exactly how far it goes.
 | Message types | anything a Pydantic field accepts | JSON-representable and registered |
 | Latency and failure | in process | a network is in the middle |
 
+A message crosses as JSON, written and read by field name, so an alias makes no
+difference to what arrives. Three things do not survive the trip:
+
+- A `dict` whose keys are tuples. JSON has only string keys, so the peer
+  refuses the message.
+- The extra fields of a subclass of a plain `BaseModel`, held in a field
+  declared as its base. The field is written as the declared type.
+- Infinity and NaN inside a plain `BaseModel` nested in a message. They arrive
+  as `null`, unless that model sets `ser_json_inf_nan="constants"` as
+  `Message` does.
+
 Location transparency in tapio means **addressing is uniform**. An actor
 holding a ref sends, asks and watches without knowing which node the target is
 on. It deliberately stops in two places, and both are in bold above.

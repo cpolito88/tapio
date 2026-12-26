@@ -1,10 +1,12 @@
 """Starting an actor on another node, and everything a spawner refuses."""
 
+import json
+import math
 from datetime import timedelta
 from typing import Any
 
 import pytest
-from pydantic import field_validator
+from pydantic import ConfigDict, Field, computed_field, field_validator
 
 from tapio import (
     Behavior,
@@ -22,6 +24,7 @@ from tapio import (
 )
 from tapio.actor import (
     ActorContext,
+    ActorPath,
     ActorRef,
     ActorSystem,
     Signal,
@@ -346,6 +349,46 @@ async def test_a_key_that_is_registered_but_not_offered_is_refused(
     # offered: a spawner starts what it was told to start and nothing else.
     assert factory_for_key("test-unoffered") is not None
     assert _children_of(system, "spawner") == ()
+
+
+class AliasedArgs(Message):
+    """Arguments with an alias, and with a field a dump would add."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    size: int = Field(default=1, alias="poolSize")
+    limit: float = 0.0
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def double(self) -> int:
+        return self.size * 2
+
+
+@remote_behavior("test-aliased")
+def spawnable_aliased(args: AliasedArgs) -> Behavior[Crash]:
+    """A factory whose tests stop at its arguments."""
+    raise BoomError("only the arguments are built")
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        AliasedArgs(poolSize=4, limit=math.inf),
+        {"poolSize": 4, "limit": math.inf},
+        {"size": 4, "limit": math.inf},
+    ],
+    ids=["model", "by alias", "by name"],
+)
+def test_arguments_with_an_alias_reach_the_factory(written: Any):
+    factory = factory_for_key("test-aliased")
+    assert factory is not None
+    reply_to: ActorRef[Any] = ActorRef(ActorPath.root("a").child("b"))
+    request = Spawn(factory="test-aliased", args=written, reply_to=reply_to)
+
+    on_the_wire = json.loads(request.model_dump_json())["args"]
+
+    assert factory.arguments(on_the_wire) == AliasedArgs(poolSize=4, limit=math.inf)
 
 
 async def test_arguments_that_do_not_validate_are_refused(system: ActorSystem):
