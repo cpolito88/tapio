@@ -422,6 +422,8 @@ class BehaviorTestKit(Generic[T]):
 
         Raises:
             MessageTypeError: If the message is not of the declared type.
+            BehaviorTypeError: If the handler returned something that is not a
+                behavior, such as the `None` of a missing `return`.
             AssertionError: If the behavior has already stopped.
             Exception: Whatever the handler raised. The kit does not
                 supervise, so a failure surfaces in the test.
@@ -446,7 +448,9 @@ class BehaviorTestKit(Generic[T]):
         """
         behavior = self._receiving("take a signal")
         nxt = await behavior.receive_signal(self._ctx, signal)
-        self._become(nxt)
+        # A cell takes nothing returned here as no change, so the kit does too.
+        if nxt is not None:
+            self._become(nxt)
         return nxt
 
     def _receiving(self, action: str) -> ReceivingBehavior[T]:

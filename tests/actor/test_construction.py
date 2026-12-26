@@ -79,6 +79,12 @@ def test_a_factory_that_raises_raises_to_the_caller():
         construct(Behaviors.setup(build), _Host())
 
 
+@pytest.mark.parametrize("returned", [None, _Host], ids=["nothing", "a class"])
+def test_what_is_not_a_behavior_is_refused(returned: Any):
+    with pytest.raises(BehaviorTypeError, match=r"returns Behaviors\.same\(\)"):
+        construct(Behaviors.setup(lambda ctx: returned), _Host())
+
+
 def _sink() -> Behavior[Ping]:
     async def on_message(message: Any) -> Behavior[Ping]:
         return Behaviors.same()

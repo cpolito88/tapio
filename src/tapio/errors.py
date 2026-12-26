@@ -61,6 +61,10 @@ class BehaviorTypeError(TapioError, TypeError):
     Raised when there is neither an explicit `msg_type` nor a readable
     annotation. A behavior with no message type is never spawned, because
     silently skipping the type check is what the check exists to prevent.
+
+    Raised too when a message handler or a factory returns something that is
+    not a behavior. The usual cause is a missing `return`, which returns
+    `None`.
     """
 
 

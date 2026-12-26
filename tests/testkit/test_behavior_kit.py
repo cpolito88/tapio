@@ -1,6 +1,7 @@
 """Running one behavior with no system, and reading back what it did."""
 
 import importlib
+from typing import Any
 
 import pytest
 
@@ -13,6 +14,7 @@ from tapio.actor import (
     DeadLetterReason,
     MailboxConfig,
     PostStop,
+    Signal,
     StashBuffer,
     SupervisorStrategy,
 )
@@ -313,6 +315,31 @@ async def test_signals_are_delivered_by_hand():
     await kit.signal(PostStop())
 
     assert seen == ["PostStop"]
+
+
+async def test_a_message_handler_that_returns_nothing_raises():
+    async def on_message(message: Job) -> Any:
+        return None
+
+    kit = BehaviorTestKit(Behaviors.receive_message(on_message))
+
+    with pytest.raises(BehaviorTypeError, match="expected a Behavior, got None"):
+        await kit.run(Job(item=1))
+
+
+async def test_a_signal_handler_that_returns_nothing_changes_nothing():
+    async def on_message(message: Job) -> Behavior[Job]:
+        return Behaviors.same()
+
+    async def on_signal(ctx: ActorContext[Job], signal: Signal) -> Any:
+        return None
+
+    behavior = Behaviors.receive_message(on_message, on_signal=on_signal)
+    kit = BehaviorTestKit(behavior)
+
+    await kit.signal(PostStop())
+
+    assert kit.behavior is behavior
 
 
 async def test_a_failing_handler_raises_into_the_test():

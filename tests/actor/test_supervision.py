@@ -6,7 +6,9 @@ cleared in `test_stash.py`.
 """
 
 import asyncio
+import logging
 from datetime import timedelta
+from typing import Any
 
 import pytest
 
@@ -27,6 +29,7 @@ from tapio.testkit import (
     ManualTime,
     assert_no_leaked_tasks,
 )
+from tapio.testkit.manual_time import terminate_system
 from tests.failures import (
     BoomError,
     Job,
@@ -834,6 +837,226 @@ async def test_a_resumed_construction_failure_leaves_nothing_it_started(
     assert seen == ["ping 1", "built", "ping 2", "built"]
     assert [p for p in system.refs.paths() if p.name == "helper"] == []
     assert cell_of(actor).timers.keys == ()
+
+
+async def test_a_handler_that_returns_nothing_is_a_failure(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    async def on_message(message: Ping) -> Any:
+        return None
+
+    actor = system.spawn(Behaviors.receive_message(on_message), name="actor")
+    with caplog.at_level(logging.ERROR, logger="tapio.actor"):
+        actor.tell(Ping(n=1))
+        await eventually(lambda: not cell_of(actor).is_alive)
+
+    assert "expected a Behavior, got None" in caplog.text
+
+
+async def test_a_handler_that_returns_nothing_can_be_resumed(system: ActorSystem):
+    seen: list[int] = []
+
+    async def on_message(message: Ping) -> Any:
+        seen.append(message.n)
+
+    actor = system.spawn(
+        Behaviors.supervise(Behaviors.receive_message(on_message)).on_failure(
+            SupervisorStrategy.resume(), on=BehaviorTypeError
+        ),
+        name="actor",
+    )
+    for n in range(3):
+        actor.tell(Ping(n=n))
+
+    await eventually(lambda: seen == [0, 1, 2])
+
+
+async def _await_cancelled() -> None:
+    """Wait for something that somebody else has cancelled."""
+    shared: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    shared.cancel()
+    await shared
+
+
+def _awaits_cancelled(seen: list[str], *, during: str) -> Behavior[Job]:
+    """Record like `recording`, and await something cancelled in one handler."""
+
+    def build(ctx: ActorContext[Job]) -> Behavior[Job]:
+        seen.append("setup")
+
+        async def on_message(ctx: ActorContext[Job], message: Job) -> Behavior[Job]:
+            seen.append(f"job {message.item}")
+            if message.item == during_item:
+                await _await_cancelled()
+            if message.fail:
+                raise BoomError("boom")
+            return Behaviors.same()
+
+        async def on_signal(ctx: ActorContext[Job], signal: Signal) -> Behavior[Job]:
+            seen.append(type(signal).__name__)
+            if type(signal).__name__ == during:
+                await _await_cancelled()
+            return Behaviors.same()
+
+        return Behaviors.receive(on_message, on_signal=on_signal)
+
+    during_item = 1 if during == "message" else None
+    return Behaviors.setup(build)
+
+
+async def test_awaiting_something_cancelled_is_a_failure_that_restarts(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    seen: list[str] = []
+    actor = system.spawn(
+        Behaviors.supervise(_awaits_cancelled(seen, during="message")).on_failure(
+            RESTART
+        ),
+        name="actor",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="tapio.actor"):
+        actor.tell(Job(item=1))
+        actor.tell(Job(item=2))
+        await eventually(lambda: "job 2" in seen)
+
+    assert seen == ["setup", "job 1", "PreRestart", "setup", "job 2"]
+    assert "something this actor was waiting for was cancelled" in caplog.text
+
+
+async def test_awaiting_something_cancelled_unsupervised_runs_the_stop_hook(
+    system: ActorSystem,
+):
+    seen: list[str] = []
+    actor = system.spawn(_awaits_cancelled(seen, during="message"), name="actor")
+
+    actor.tell(Job(item=1))
+    await eventually(lambda: not cell_of(actor).is_alive)
+
+    assert seen == ["setup", "job 1", "PostStop"]
+
+
+async def test_awaiting_something_cancelled_in_a_signal_handler_is_a_failure(
+    system: ActorSystem,
+):
+    seen: list[str] = []
+    victim = system.spawn(
+        Behaviors.receive_message(_stop_on_ping, msg_type=Ping), name="victim"
+    )
+    actor = system.spawn(
+        Behaviors.supervise(_awaits_cancelled(seen, during="Terminated")).on_failure(
+            RESTART
+        ),
+        name="actor",
+    )
+    cell_of(actor).watch(victim)
+
+    victim.tell(Ping(n=1))
+    await eventually(lambda: "Terminated" in seen)
+    actor.tell(Job(item=2))
+    await eventually(lambda: "job 2" in seen)
+
+    assert seen == ["setup", "Terminated", "PreRestart", "setup", "job 2"]
+
+
+async def test_awaiting_something_cancelled_in_pre_restart_does_not_stop_the_restart(
+    system: ActorSystem,
+):
+    seen: list[str] = []
+    actor = system.spawn(
+        Behaviors.supervise(_awaits_cancelled(seen, during="PreRestart")).on_failure(
+            RESTART
+        ),
+        name="actor",
+    )
+
+    actor.tell(Job(fail=True))
+    actor.tell(Job(item=2))
+    await eventually(lambda: "job 2" in seen)
+
+    assert seen == ["setup", "job 0", "PreRestart", "setup", "job 2"]
+
+
+async def test_an_adapter_that_reads_something_cancelled_is_a_failure(
+    system: ActorSystem,
+):
+    seen: list[str] = []
+    adapters: list[ActorRef[Ping]] = []
+
+    def translate(message: Ping) -> Job:
+        shared: asyncio.Future[Job] = asyncio.get_running_loop().create_future()
+        shared.cancel()
+        return shared.result()
+
+    actor = system.spawn(
+        recording(
+            seen,
+            strategy=SupervisorStrategy.resume(),
+            on_setup=lambda ctx: adapters.append(ctx.message_adapter(translate)),
+        ),
+        name="actor",
+    )
+
+    adapters[0].tell(Ping(n=1))
+    actor.tell(Job(item=2))
+    await eventually(lambda: "job 2" in seen)
+
+    assert seen == ["setup", "job 2"]
+
+
+async def test_a_rebuild_that_reads_something_cancelled_stops_the_actor(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    rebuilding = False
+
+    def read_shared(ctx: ActorContext[Job]) -> None:
+        nonlocal rebuilding
+        if rebuilding:
+            shared: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            shared.cancel()
+            shared.result()
+        rebuilding = True
+
+    actor = system.spawn(
+        recording([], strategy=RESTART, on_setup=read_shared), name="actor"
+    )
+
+    with caplog.at_level(logging.ERROR, logger="tapio.actor"):
+        actor.tell(Job(fail=True))
+        await eventually(lambda: not cell_of(actor).is_alive)
+
+    assert "failed while restarting; stopping" in caplog.text
+
+
+async def test_cancelling_the_actor_itself_is_not_a_failure(manual_time: ManualTime):
+    seen: list[str] = []
+    entered = asyncio.Event()
+
+    async def on_message(message: Ping) -> Behavior[Ping]:
+        seen.append(f"ping {message.n}")
+        entered.set()
+        await asyncio.Event().wait()
+        return Behaviors.same()
+
+    async def on_signal(ctx: ActorContext[Ping], signal: Signal) -> Behavior[Ping]:
+        seen.append(type(signal).__name__)
+        return Behaviors.same()
+
+    with assert_no_leaked_tasks():
+        system = ActorSystem("wedged")
+        actor = system.spawn(
+            Behaviors.supervise(
+                Behaviors.receive_message(on_message, on_signal=on_signal)
+            ).on_failure(RESTART),
+            name="actor",
+        )
+        actor.tell(Ping(n=1))
+        await entered.wait()
+        # Shutdown cancels the handler at its deadline. Read as a failure, the
+        # actor would go on to its next signal.
+        await terminate_system(system)
+
+    assert seen == ["ping 1"]
 
 
 async def _stop_on_ping(message: Ping) -> Behavior[Ping]:

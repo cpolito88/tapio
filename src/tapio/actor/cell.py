@@ -401,6 +401,32 @@ class LocalActorRef(ActorRef[T]):
         return await run_ask(self, make, expect=expect, timeout=timeout)
 
 
+def _as_failure(cancelled: asyncio.CancelledError) -> Exception:
+    """Turn a cancellation that was not aimed at this actor into a failure.
+
+    A handler gets the same `CancelledError` in two cases. Either the actor's
+    own task was cancelled, or the handler awaited a task or a future that
+    somebody else cancelled. Only the first means the actor has to stop. The
+    second is the handler failing, and `CancelledError` is not an `Exception`,
+    so supervision would never see it.
+
+    Args:
+        cancelled: What the actor's code raised.
+
+    Returns:
+        An error that supervision can decide on, caused by `cancelled`.
+
+    Raises:
+        asyncio.CancelledError: If the actor's own task was cancelled.
+    """
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise cancelled
+    error = RuntimeError("something this actor was waiting for was cancelled")
+    error.__cause__ = cancelled
+    return error
+
+
 class ActorCell(Generic[T]):
     """One actor: a mailbox, a behavior, a task, its children and its watchers."""
 
@@ -998,9 +1024,9 @@ class ActorCell(Generic[T]):
                 else:
                     await self._on_message(envelope)
         finally:
-            # Cancellation reaches here too. It is a BaseException, so it is
-            # never caught below and never becomes a supervision decision: a
-            # cancelled actor stops, it does not restart.
+            # Cancelling this task reaches here too. `_as_failure` lets it
+            # through, so it never becomes a supervision decision: a cancelled
+            # actor stops, it does not restart.
             self._finish()
 
     async def _on_signal(self, signal: Signal) -> None:
@@ -1020,6 +1046,8 @@ class ActorCell(Generic[T]):
             # can run deferred construction, which is user code.
             if nxt is not None:
                 await self._become(nxt, signal)
+        except asyncio.CancelledError as cancelled:
+            await self._on_failure(_as_failure(cancelled))
         except Exception as error:
             await self._on_failure(error)
 
@@ -1039,6 +1067,9 @@ class ActorCell(Generic[T]):
         elif isinstance(message, AdaptedMessage):
             try:
                 message = self._translate(message)
+            except asyncio.CancelledError as cancelled:
+                await self._on_failure(_as_failure(cancelled))
+                return
             except Exception as error:
                 # The translation is this actor's own code, which is the whole
                 # reason it runs here rather than at the send site: a mistake
@@ -1061,6 +1092,8 @@ class ActorCell(Generic[T]):
             # its factory here, and that is user code that can raise like the
             # handler itself.
             await self._become(nxt, message)
+        except asyncio.CancelledError as cancelled:
+            await self._on_failure(_as_failure(cancelled))
         except Exception as error:
             # The exception never leaves this loop: it becomes a decision, and
             # the sender hears nothing about it.
@@ -1107,6 +1140,12 @@ class ActorCell(Generic[T]):
         """
         try:
             await self._deliver_signal(signal)
+        except asyncio.CancelledError as cancelled:
+            self._log.error(
+                "failed while handling %s",
+                type(signal).__name__,
+                exc_info=_as_failure(cancelled),
+            )
         except Exception:
             self._log.exception("failed while handling %s", type(signal).__name__)
 
@@ -1211,7 +1250,10 @@ class ActorCell(Generic[T]):
 
         try:
             behavior = self._construct(self._initial)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            # A factory never awaits, so a `CancelledError` here is something
+            # it read, not this task being cancelled.
+            #
             # The behavior itself cannot be rebuilt, so there is nothing to
             # restart into. Failing the restart the same way twice is a loop,
             # and stopping is the honest end of it.
@@ -1376,7 +1418,8 @@ class ActorCell(Generic[T]):
             The behavior the actor will run.
 
         Raises:
-            BehaviorTypeError: If construction does not come to an end.
+            BehaviorTypeError: If construction does not come to an end, or
+                ends in something that is not a behavior.
             Exception: Whatever a factory raised, after what it started has
                 been stopped.
         """
