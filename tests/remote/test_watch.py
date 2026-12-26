@@ -1,5 +1,6 @@
 """Watching an actor that lives on another system."""
 
+import asyncio
 import json
 
 import pytest
@@ -10,10 +11,18 @@ from tapio.actor.signals import Signal, Terminated
 from tapio.remote.codec import encode
 from tapio.remote.failure import PeerUnreachable
 from tapio.remote.transport import framed
-from tapio.testkit import TestProbe, assert_no_leaked_tasks
+from tapio.testkit import TestProbe, assert_no_leaked_tasks, drop_links
 from tests.failures import eventually
 from tests.internals import cell_of
-from tests.remote.peers import Tick, counting, dial, remoting, uri, watching
+from tests.remote.peers import (
+    Tick,
+    counting,
+    dial,
+    held_closes,
+    remoting,
+    uri,
+    watching,
+)
 
 
 async def test_watching_a_remote_actor_that_stops_delivers_terminated(
@@ -358,3 +367,52 @@ async def test_a_ref_resolved_after_its_actor_stopped_still_equals_the_live_one(
 
     assert stale == worker
     assert hash(stale) == hash(worker)
+
+
+@pytest.mark.parametrize("dialler", ["closer", "watcher"])
+@pytest.mark.parametrize("names", [("aaa", "zzz"), ("zzz", "aaa")])
+async def test_a_redial_that_overtakes_the_old_close_does_not_lose_a_watch(
+    names: tuple[str, str], dialler: str
+):
+    # The watched node ends its association and sends again before the watching
+    # node sees the old socket close. The names decide which address sorts
+    # lower, and so which end wins a dial.
+    gate = asyncio.Event()
+    with assert_no_leaked_tasks():
+        closer = ActorSystem(names[0], remoting())
+        watcher = ActorSystem(names[1], remoting())
+        try:
+            assert closer.remote is not None
+            closer.remote.set_link_filter(held_closes(gate))
+            seen: list[str] = []
+            got: list[int] = []
+            worker = closer.spawn(counting([]), "worker")
+            sink = watcher.spawn(counting(got), "sink")
+            to_sink = await closer.resolve(uri(watcher, sink), expect=Tick)
+            to_worker = await watcher.resolve(uri(closer, worker), expect=Tick)
+            first = to_sink if dialler == "closer" else to_worker
+            first.tell(Tick(n=1))
+            await eventually(
+                lambda: (
+                    bool(closer.remote and closer.remote.associations)
+                    and bool(watcher.remote and watcher.remote.associations)
+                )
+            )
+            watcher.spawn(watching(to_worker, seen), "watcher")
+            await eventually(lambda: len(cell_of(worker).watchers) == 1)
+
+            drop_links(closer)
+            to_sink.tell(Tick(n=2))
+            await asyncio.sleep(0.05)
+            if (names, dialler) == (("zzz", "aaa"), "watcher"):
+                # The watching node prefers the link it dialled, and declines
+                # the redial until it sees that link close.
+                assert 2 not in got
+                gate.set()
+
+            await eventually(lambda: 2 in got)
+            await eventually(lambda: seen == [f"terminated {worker.path}"])
+        finally:
+            gate.set()
+            await closer.terminate()
+            await watcher.terminate()

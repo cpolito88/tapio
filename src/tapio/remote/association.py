@@ -7,7 +7,8 @@ connections happen to be open.
 
 An association is an actor. Its writer is the cell's receive loop, its
 outbound buffer is the cell's bounded mailbox, its heartbeat is a cell timer,
-and its reader is one task the cell cancels when it stops. Remoting therefore
+and its reader is one task the cell cancels when it stops, together with the
+flush that task runs while a link is coming up. Remoting therefore
 adds no new rule about who owns a task, and the existing leak check covers it.
 
 Delivery is **at-most-once**. No acks, no retries, no resend buffer: a frame
@@ -46,6 +47,7 @@ from tapio.actor.signals import PostStop, Signal
 from tapio.actor.timers import TimerScheduler
 from tapio.actor.watch import Watcher, WatchTarget
 from tapio.dispatch.dispatcher import Dispatcher
+from tapio.dispatch.tasks import cancel_and_wait
 from tapio.errors import (
     FrameTooLargeError,
     HandshakeError,
@@ -96,6 +98,9 @@ _log = runtime_logger("remote")
 
 _HEARTBEAT = "heartbeat"
 """The timer key, and the link frame kind it writes."""
+
+_REDIALS = 20
+"""How many times a superseded dial is tried again inside `handshake_timeout`."""
 
 
 class Outbound(Carrier):
@@ -550,6 +555,11 @@ class Association:
         socket underneath is swapped. Frames already written to the old link
         are at-most-once, like every other frame on a link that ended.
 
+        Only for an association whose own dial was never welcomed. Once a link
+        has been up, the peer holds its end of the watches, and a new dial
+        from the peer means it dropped them, so the endpoint replaces the
+        association instead.
+
         Args:
             link: The handshaken link to take over.
             uid: The peer's incarnation uid, as that handshake established it.
@@ -960,7 +970,7 @@ class Association:
         self.close(decision.detail)
 
     async def _run(self) -> None:
-        """Open the link, then read it until it ends. The association's one task."""
+        """Open the link, then read it until it ends."""
         handle = self._handle
         if handle is None:  # pragma: no cover - released before the reader ran
             return
@@ -970,14 +980,12 @@ class Association:
                 try:
                     link = await self._dial()
                 except LinkSupersededError as error:
-                    await self._wait_for_the_peers_link(error)
-                    return
+                    link = await self._wait_for_the_peers_link(error)
                 # No await between the dial returning and the handle taking
                 # the socket, so there is no window in which the close is
                 # owed by nobody.
                 handle.holds(link)
-            await self._open(link)
-            await self._read(link)
+            await self._flush_and_read(link)
         except asyncio.CancelledError:
             raise
         except (FrameTooLargeError, MessageDecodingError) as error:
@@ -1004,7 +1012,38 @@ class Association:
             _log.exception("reading the link to %s failed", self._peer)
             self.close(f"reading the link failed: {type(error).__name__}: {error}")
 
-    async def _wait_for_the_peers_link(self, superseded: LinkSupersededError) -> None:
+    async def _flush_and_read(self, link: Link) -> None:
+        """Read the link while what was held for it is still being flushed.
+
+        Both ends can hold more than the socket buffers take. If each end
+        finished its flush before it read a byte, each flush would wait for
+        the other end to read, and neither ever would.
+
+        The two tasks belong to the reader task that runs this. It ends only
+        after both have, however it ends, so closing the handle still ends
+        everything that uses the link. The first failure of either one ends
+        both: a flush parked on a peer must not hide that the read is over.
+        """
+        spawn = self._host.dispatcher.spawn_task
+        reading = spawn(self._read(link), name=f"tapio-link-read:{self._peer}")
+        flushing = spawn(self._open(link), name=f"tapio-link-flush:{self._peer}")
+        try:
+            # The read never returns, so this wait ends when a task fails.
+            done, _ = await asyncio.wait(
+                {reading, flushing}, return_when=asyncio.FIRST_EXCEPTION
+            )
+            # The read goes first, because it says more about why a link
+            # ended than the write that failed alongside it.
+            for task in (reading, flushing):
+                if task in done:
+                    task.result()
+        finally:
+            try:
+                await cancel_and_wait(flushing)
+            finally:
+                await cancel_and_wait(reading)
+
+    async def _wait_for_the_peers_link(self, superseded: LinkSupersededError) -> Link:
         """Hold everything queued until the link the peer is dialling arrives.
 
         Both ends dialled, and the peer's link wins. The peer said so before
@@ -1014,16 +1053,32 @@ class Association:
         `adopt`, which retires this task, so the wait normally ends by being
         cancelled.
 
+        The peer gives the same answer when the link it prefers is one this
+        system has already ended and the peer has not yet seen end. No link is
+        on its way then, so this dials again at short intervals. The peer
+        accepts once it notices the old link is gone.
+
+        Returns:
+            The link a later dial opened.
+
         Raises:
             HandshakeError: If the peer's link has not arrived within
                 `handshake_timeout`. The caller closes the association, and
                 what it holds is dead-lettered.
         """
         _log.debug("%s; waiting for its link", superseded)
-        # The peer just answered a handshake, which is as good as a heartbeat.
-        self._detector.heartbeat(self._host.dispatcher.now())
+        now = self._host.dispatcher.now
         seconds = self._host.settings.handshake_timeout.total_seconds()
-        await asyncio.sleep(seconds)
+        deadline = now() + seconds
+        while (left := deadline - now()) > 0:
+            # The peer just answered a handshake, which is as good as a
+            # heartbeat.
+            self._detector.heartbeat(now())
+            await asyncio.sleep(min(seconds / _REDIALS, left))
+            try:
+                return await self._dial()
+            except LinkSupersededError:
+                continue
         msg = (
             f"{self._peer} said its own link would replace this one, and it "
             f"did not arrive within {seconds:g}s"
@@ -1101,11 +1156,24 @@ class Association:
         link becomes the actor's to write to only once nothing is left
         waiting. Nothing awaits between that check and the assignment, so no
         frame can overtake the ones in front of it.
+
+        Each write is bounded, as in `_write` and for the same reason. The
+        link is being read meanwhile, so a peer that heartbeats and never
+        reads is not silent, and only this deadline ends the flush.
         """
         while self._pending:
             outbound = self._pending.popleft()
             try:
-                await link.write_frame(outbound.frame)
+                async with asyncio.timeout(self._write_budget()):
+                    await link.write_frame(outbound.frame)
+            except TimeoutError:
+                stalled = (
+                    f"{self._peer} accepted no bytes for {self._write_budget():g}s"
+                )
+                self._lost_with_old_link(outbound, stalled)
+                await self._declare_unreachable(stalled)
+                if self._closing:
+                    break
             except BaseException as error:
                 # The frame in hand is in neither `_pending` nor the mailbox,
                 # so it is accounted for here or not at all. It is not put

@@ -472,6 +472,13 @@ class RemoteEndpoint:
                 _log.debug("closing a second link from %s; ours won", peer)
                 self.close_link_later(link, peer)
                 return
+            elif existing.peer_uid:
+                # This link was up, and the peer dials only when it holds no
+                # association. It has ended its end, and dropped its side of
+                # every watch with it. Keeping this end would keep watches the
+                # peer no longer knows about, and their watchers would never
+                # hear anything.
+                existing.close(f"{peer} dialled again, so the old link is over")
             else:
                 _log.debug("taking the link %s dialled; theirs won", peer)
                 existing.adopt(link, uid)
