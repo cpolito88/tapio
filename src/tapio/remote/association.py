@@ -590,17 +590,21 @@ class Association:
         """Close the link when this association's actor never got to stop.
 
         `_release` closes the socket on `PostStop`, which is the ordinary
-        path. An association adopted so late that the endpoint's stop sweep had
-        already passed it gets no `PostStop`, so its socket would be left for
-        the garbage collector. The endpoint calls this on its own way down to
-        close it, in the same reader-then-link order `_release` takes so a read
-        in flight ends before the link does.
+        path. Two associations get no `PostStop`. One was adopted so late that
+        the endpoint's stop sweep had already passed it. The other had its
+        actor cancelled at the shutdown deadline, while parked in a write.
+        Either socket would be left for the garbage collector. The endpoint
+        calls this on its own way down to close it, in the same
+        reader-then-link order `_release` takes so a read in flight ends
+        before the link does.
+
+        Having been asked to close is no reason to skip this. `close` only
+        asks the actor to stop, and this is for an actor that never did.
         """
-        if self._closing:
-            return
         self._closing = True
         self._linked.set()
         self._fail_ready("the association stopped")
+        self._account_for_pending()
         self._settle()
         try:
             await self._close_sockets()
@@ -785,6 +789,14 @@ class Association:
                     detail=stalled,
                 )
             await self._declare_unreachable(stalled)
+        except asyncio.CancelledError:
+            # The shutdown deadline passed while this write was parked. The
+            # frame is in neither the mailbox nor `_pending`, so it is
+            # accounted for here or not at all.
+            self._lost_with_old_link(
+                outbound, "the system stopped while it was being written"
+            )
+            raise
         except OSError as error:
             if self._was_replaced(link):
                 self._lost_with_old_link(
@@ -815,9 +827,9 @@ class Association:
         """Account for a frame that was on a link that ended under it.
 
         That is a link a dial race retired, or one that closed while the frame
-        was being written. It is not sent again on another link. It may
-        already have reached the peer in part or in full, and delivery is at
-        most once.
+        was being written, or one whose writer was cancelled. It is not sent
+        again on another link. It may already have reached the peer in part or
+        in full, and delivery is at most once.
         """
         if isinstance(outbound, Outbound):
             self._dead_letter(
@@ -1208,6 +1220,13 @@ class Association:
         self._closing = True
         self._linked.set()
         self._fail_ready("the association stopped")
+        self._account_for_pending()
+        self._settle()
+        self._host.forget(self)
+        await self._close_sockets()
+
+    def _account_for_pending(self) -> None:
+        """Dead-letter the messages that were still waiting for a link."""
         while self._pending:
             outbound = self._pending.popleft()
             if isinstance(outbound, Outbound):
@@ -1219,9 +1238,6 @@ class Association:
                         f"the association with {self._peer} stopped before it left"
                     ),
                 )
-        self._settle()
-        self._host.forget(self)
-        await self._close_sockets()
 
     async def _close_sockets(self) -> None:
         """Release every socket this association still owes a close on.

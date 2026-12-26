@@ -29,7 +29,13 @@ from tapio.remote.codec import LENGTH_PREFIX, encode
 from tapio.remote.failure import PeerUnreachable
 from tapio.remote.handle import LinkHandle
 from tapio.remote.handshake import accept
-from tapio.remote.transport import framed, is_link_frame, link_body
+from tapio.remote.transport import (
+    FrameLink,
+    Link,
+    framed,
+    is_link_frame,
+    link_body,
+)
 from tapio.testkit import (
     IsolatedRemoteSettings,
     assert_no_leaked_tasks,
@@ -645,6 +651,60 @@ async def test_a_close_from_the_reader_survives_a_full_outbound_lane():
         finally:
             await one.terminate()
             await two.terminate()
+
+
+@pytest.mark.parametrize("before", ["open", "closing", "replaced"])
+async def test_a_write_parked_at_the_shutdown_deadline_leaks_nothing(before: str):
+    # The actor is cancelled while it is parked in a write, so it never gets
+    # to release its socket. The endpoint has to, also when the association
+    # had been asked to close, or had already been replaced. This system does
+    # the dialling, because a server closes the links it accepted by itself.
+    with assert_no_leaked_tasks():
+        settings = remoting(heartbeat_interval=timedelta(seconds=60))
+        alpha = ActorSystem(
+            "alpha",
+            settings.model_copy(
+                update={"shutdown_timeout": timedelta(milliseconds=200)}
+            ),
+        )
+        beta = ActorSystem("beta", remoting())
+        try:
+            assert alpha.remote is not None
+            parked = asyncio.Event()
+            stall = stalled_writes(after=1, parked=parked)
+            opened: list[FrameLink] = []
+
+            def remember(link: FrameLink) -> Link:
+                opened.append(link)
+                return stall(link)
+
+            alpha.remote.set_link_filter(remember)
+            letters: list[DeadLetter] = []
+            alpha.dead_letters.subscribe(letters.append)
+            seen: list[int] = []
+            ticker = beta.spawn(counting(seen), "ticker")
+            remote = await alpha.resolve(uri(beta, ticker), expect=Tick)
+            remote.tell(Tick(n=0))
+            await eventually(lambda: seen == [0])
+            remote.tell(Tick(n=1))
+            await parked.wait()
+            remote.tell(Tick(n=2))
+            if before != "open":
+                drop_links(alpha)
+            if before == "replaced":
+                remote.tell(Tick(n=3))
+                await eventually(lambda: seen == [0, 3])
+
+            await alpha.terminate()
+
+            # Asked of the sockets here, before beta goes away and ends the
+            # links from its side.
+            assert all(link._writer.is_closing() for link in opened)
+            lost = [d.message.n for d in letters if isinstance(d.message, Tick)]
+            assert sorted(lost) == [1, 2]
+        finally:
+            await alpha.terminate()
+            await beta.terminate()
 
 
 async def test_a_watch_that_cannot_be_sent_is_answered_at_once():

@@ -15,9 +15,16 @@ from typing import Any
 import pytest
 
 from tapio.actor import ActorContext, ActorSystem, Behavior, Behaviors, DeadLetter
+from tapio.actor.dead_letters import DeadLetterReason
 from tapio.actor.path import ActorPath
 from tapio.dispatch.dispatcher import Dispatcher
-from tapio.errors import InsecureRemoteConfig, MessageTypeError, RefResolutionError
+from tapio.errors import (
+    ActorSystemTerminating,
+    AskTargetUnreachable,
+    InsecureRemoteConfig,
+    MessageTypeError,
+    RefResolutionError,
+)
 from tapio.remote.address import Address
 from tapio.remote.codec import LENGTH_PREFIX, encode
 from tapio.remote.endpoint import PeerOutbox
@@ -41,7 +48,15 @@ from tests.conftest import TlsCerts
 from tests.failures import eventually
 from tests.internals import endpoint
 from tests.messages import NotAMessage
-from tests.remote.peers import RecordingLink, Tick, counting, remoting, uri
+from tests.remote.peers import (
+    Ping,
+    Pong,
+    RecordingLink,
+    Tick,
+    counting,
+    remoting,
+    uri,
+)
 
 
 async def test_resolving_this_system_gives_the_live_local_ref(alpha: ActorSystem):
@@ -304,6 +319,59 @@ async def refused(port: int) -> None:
     """Assert that nothing answers on a port."""
     with pytest.raises(ConnectionRefusedError):
         await asyncio.open_connection("127.0.0.1", port)
+
+
+async def test_a_send_while_the_links_are_stopping_is_a_dead_letter(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # The endpoint's actor refuses a spawn as soon as it starts stopping its
+    # associations, and the endpoint is marked closed only when they have
+    # stopped. Holding its close back keeps a send in between those two.
+    with assert_no_leaked_tasks():
+        alpha = ActorSystem("alpha", remoting())
+        beta = ActorSystem("beta", remoting())
+        remoted = endpoint(alpha)
+        release = asyncio.Event()
+        close = remoted.close
+
+        async def held() -> None:
+            await release.wait()
+            await close()
+
+        monkeypatch.setattr(remoted, "close", held)
+        letters: list[DeadLetter] = []
+        alpha.dead_letters.subscribe(letters.append)
+        seen: list[int] = []
+        ticker = beta.spawn(counting(seen), "ticker")
+        remote = await alpha.resolve(uri(beta, ticker), expect=Tick)
+        asked = await alpha.resolve(uri(beta, ticker), expect=Ping)
+        remote.tell(Tick(n=0))
+        await eventually(lambda: seen == [0])
+        terminating = asyncio.create_task(alpha.terminate())
+        try:
+            await eventually(lambda: remoted.associations == ())
+            assert not terminating.done()
+            assert not remoted.is_closing
+
+            remote.tell(Tick(n=1))
+            await remote.offer(Tick(n=2))
+            await asyncio.to_thread(remote.tell, Tick(n=3))
+            await eventually(lambda: len(letters) == 3)
+            with pytest.raises(AskTargetUnreachable):
+                await asked.ask(lambda me: Ping(n=4, reply_to=me), expect=Pong)
+            with pytest.raises(ActorSystemTerminating):
+                await remoted.reconnect(beta.address)
+        finally:
+            release.set()
+            await terminating
+            await beta.terminate()
+
+        told = [d.message.n for d in letters if isinstance(d.message, Tick)]
+        assert told == [1, 2, 3]
+        assert {letter.reason for letter in letters} == {
+            DeadLetterReason.NO_ASSOCIATION
+        }
+        assert seen == [0]
 
 
 async def test_a_refused_link_is_closed_by_a_task_the_endpoint_holds():
