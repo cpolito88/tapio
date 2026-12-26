@@ -403,8 +403,10 @@ class TapioSettings(BaseSettings):
     The type check is unconditional and cheap. This switch controls the
     expensive half, a full re-validation whose result is discarded, so the
     cost is measurable and tunable in one place rather than at call sites.
-    Turning it off changes cost and nothing else: the recipient always receives
-    the object the sender passed.
+    Turning it off never changes what arrives: the recipient always receives
+    the object the sender passed. It does let through a message whose contents
+    would be refused, which includes one with a validator that does not accept
+    its own output. [Message][tapio.message.Message] says which those are.
     """
 
     default_mailbox_capacity: Annotated[int, Field(ge=1)] | None = None

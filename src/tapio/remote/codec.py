@@ -27,13 +27,19 @@ see.
 is read, so an oversized frame costs a header and a refusal instead of the
 memory the peer asked for.
 
-Encoding is `model_dump_json`. Decoding is `model_validate_json` inside the
-reading system's deserialization context, so the contents check that
-`validate_on_tell` governs locally has already happened: a message off the
-wire is validated against the registered model by construction, with no way to
-skip it. The validation is Pydantic's default lax mode, so a value that can be
-converted to a field's type, such as `"5"` for an `int`, is converted. A
-message whose `model_config` sets `strict=True` refuses those too.
+Encoding is `model_dump_json` and decoding is `model_validate_json`, both by
+field name. An alias is for the data an application exchanges with others, and
+it can differ between reading and writing, so it is never on the wire. The
+dump asks for a round trip, so it leaves out computed fields, which the reader
+would not accept back, and writes a `Json` field as the string it is read from.
+
+Decoding runs inside the reading system's deserialization context, so the
+contents check that `validate_on_tell` governs locally has already happened: a
+message off the wire is validated against the registered model by
+construction, with no way to skip it. The validation is Pydantic's default lax
+mode, so a value that can be converted to a field's type, such as `"5"` for an
+`int`, is converted. A message whose `model_config` sets `strict=True`
+refuses those too.
 """
 
 import json
@@ -166,7 +172,8 @@ def encode(
     # is already JSON, and parsing it just to serialize it again would double
     # the cost of every send.
     prefix = json.dumps(header, separators=(",", ":"))[:-1]
-    body = (prefix + ',"p":' + message.model_dump_json() + "}").encode()
+    payload = message.model_dump_json(by_alias=False, round_trip=True)
+    body = (prefix + ',"p":' + payload + "}").encode()
     if max_frame_bytes is not None and len(body) > max_frame_bytes:
         msg = (
             f"{type(message).__name__} to {to} encodes to {len(body)} bytes, "
@@ -330,7 +337,9 @@ def receive_frame(
 
     try:
         with use_context(context):
-            message = msg_type.model_validate_json(frame.payload)
+            message = msg_type.model_validate_json(
+                frame.payload, by_alias=False, by_name=True
+            )
     except Exception as error:
         # Not only ValidationError. Pydantic passes on whatever a user's
         # validator raises other than ValueError and AssertionError, and a

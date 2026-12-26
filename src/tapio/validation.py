@@ -173,7 +173,8 @@ def resolve_validator(
     if not settings.validate_on_tell:
         return check_type
 
-    # Built once. Building a TypeAdapter per send would cost far more than the
+    # For a subclass that turned re-validation off, see below. Built once,
+    # because building a TypeAdapter per send would cost far more than the
     # validation itself. The cast is for mypy only: pydantic types the
     # argument as a `TypeForm`, and mypy does not accept a `types.UnionType`
     # value as one, although pydantic handles it at runtime.
@@ -183,7 +184,17 @@ def resolve_validator(
         check_type(message)
         # Strict, and the result is dropped on purpose. The recipient gets the
         # original object either way. See the module docstring.
-        adapter.validate_python(message, strict=True)
+        #
+        # Against the message's own class, so a subclass is held to its fields
+        # and not to those of the type the recipient declared. By field name,
+        # because the values are read off an instance, which has no aliases.
+        cls = type(message)
+        if cls.model_config.get("revalidate_instances") == "always":
+            cls.model_validate(message, strict=True, by_alias=False, by_name=True)
+        else:
+            # Its own class would return it unchecked. The declared type still
+            # checks the fields they share.
+            adapter.validate_python(message, strict=True, by_alias=False, by_name=True)
 
     return check_type_and_contents
 

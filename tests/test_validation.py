@@ -12,7 +12,7 @@ They call the resolved validator directly rather than going through `tell`.
 import re
 
 import pytest
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tapio import Message, TapioSettings
 from tapio.actor import ActorPath, ActorRef
@@ -245,6 +245,80 @@ def test_a_message_that_only_adds_to_the_config_is_accepted():
         n: int
 
     assert normalize_msg_type(Strict, origin="a test") is Strict
+
+
+class Aliased(Message):
+    user_id: int = Field(alias="userId")
+
+
+class AliasedToRead(Message):
+    user_id: int = Field(default=0, validation_alias="userId")
+
+
+class Swapped(Message):
+    """Each field's alias is the other field's name."""
+
+    a: int = Field(alias="b")
+    b: str = Field(alias="a")
+
+
+class Closed(Message):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Opened(Closed):
+    n: int
+
+
+@pytest.mark.parametrize(
+    ("sent", "declared"),
+    [
+        (Aliased(userId=1), Aliased),
+        (AliasedToRead.model_validate({"userId": 1}), AliasedToRead),
+        (Swapped(b=1, a="x"), Swapped),
+        (Opened(n=1), Closed),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Message) else "",
+)
+def test_what_its_own_constructor_accepted_is_accepted(on, sent, declared):
+    resolve_validator(msg_type=declared, settings=on)(sent)
+
+
+def test_an_aliased_field_is_still_checked(on):
+    validate = resolve_validator(msg_type=Aliased, settings=on)
+    with pytest.raises(ValidationError):
+        validate(Aliased.model_construct(user_id="not-an-int"))
+
+
+def test_the_fields_a_subclass_adds_are_checked(on):
+    validate = resolve_validator(msg_type=Greeted, settings=on)
+
+    class GreetedTwice(Greeted):
+        times: int
+
+    with pytest.raises(ValidationError):
+        validate(GreetedTwice.model_construct(whom="w", times="not-an-int"))
+
+
+def test_a_subclass_that_turned_off_revalidation_is_checked_as_the_declared_type(on):
+    validate = resolve_validator(msg_type=Greeted, settings=on)
+
+    class Loose(Greeted):
+        model_config = ConfigDict(revalidate_instances="never")
+
+    with pytest.raises(ValidationError):
+        validate(Loose.model_construct(whom=17))
+
+
+def test_a_message_inside_another_keeps_its_aliased_fields():
+    # Pydantic re-validates the inner message here, by field name. Reading it
+    # by alias would find nothing and fall back to the default.
+    class Outer(Message):
+        inner: AliasedToRead
+
+    inner = AliasedToRead.model_validate({"userId": 7})
+
+    assert Outer(inner=inner).inner.user_id == 7
 
 
 def test_validation_is_on_by_default():
