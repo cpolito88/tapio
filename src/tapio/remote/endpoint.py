@@ -111,6 +111,10 @@ class RemoteEndpoint:
         self._ssl = ssl_context
         self._server: asyncio.Server | None = None
         self._associations: dict[Address, Association] = {}
+        # Every association that has not released its socket yet. More than
+        # the table above holds: one that is still closing when the peer comes
+        # back is replaced there, and still has a socket to close.
+        self._unreleased: set[Association] = set()
         self._peers: PeerProvider = StaticPeers()
         self._listening: asyncio.Task[None] | None = None
         # Every socket this endpoint owes a close on and has not handed over:
@@ -359,9 +363,8 @@ class RemoteEndpoint:
             # refused. This must be caught here, not left to propagate: the
             # handle has already let this link go, so `close` would never
             # await it and the exception would surface at collection time,
-            # unattributable to any actor. The half-started association
-            # `_adopt` recorded is closed by `close`'s own sweep; here the job
-            # is only to close this link and end cleanly.
+            # unattributable to any actor. `_adopt` recorded no association,
+            # so the job here is only to close this link and end cleanly.
             _log.debug(
                 "closing a connection from %s: the endpoint is stopping", link.peer
             )
@@ -572,9 +575,15 @@ class RemoteEndpoint:
         existing = self._live(peer)
         if existing is not None:
             return existing
-        return self._start_association(
-            Association(host=self, peer=peer, initiator=self._address)
-        )
+        try:
+            return self._start_association(
+                Association(host=self, peer=peer, initiator=self._address)
+            )
+        except ActorSystemTerminating:
+            # The endpoint's actor is stopping its children, and `_closed` is
+            # set only once they have stopped. A send in between is a send to
+            # a system that is shutting down, and it must not raise.
+            return None
 
     def _live(self, peer: Address) -> Association | None:
         """Return the association for a peer, if it is one that can still work.
@@ -786,7 +795,7 @@ class RemoteEndpoint:
             raise ActorSystemTerminating(msg)
         self.clear_quarantine(peer)
         association = self.outbound(peer)
-        if association is None:  # pragma: no cover - the check above covers it
+        if association is None:
             msg = f"cannot reconnect to {peer}: this system holds no links"
             raise ActorSystemTerminating(msg)
         await association.wait_connected(
@@ -799,7 +808,11 @@ class RemoteEndpoint:
         The next send to that peer creates a new one and dials again. Holding
         a stopped association would mean holding a link that is not there, and
         the only way to know whether the peer is back is to dial it.
+
+        This is also where the association stops being this endpoint's to
+        close.
         """
+        self._unreleased.discard(association)
         if self._associations.get(association.peer) is association:
             del self._associations[association.peer]
 
@@ -809,7 +822,6 @@ class RemoteEndpoint:
         if parent is None:  # pragma: no cover - start() precedes every send
             msg = "the remoting endpoint has not started"
             raise TapioError(msg)
-        self._associations[association.peer] = association
         self._names += 1
         name = f"{_sanitize(association.peer)}-{self._names}"
         ref: ActorRef[AssociationMessage] = parent.spawn(
@@ -821,6 +833,11 @@ class RemoteEndpoint:
             ),
         )
         association.bind(ref)
+        # Recorded only once the spawn went through. An endpoint that is
+        # stopping refuses it, and an entry made before that would replace an
+        # association that is still closing and still owes its socket.
+        self._associations[association.peer] = association
+        self._unreleased.add(association)
         return association
 
     async def close(self) -> None:
@@ -829,8 +846,8 @@ class RemoteEndpoint:
         The associations are children of this endpoint's actor, so the sweep
         that reached here is already stopping them. What is left is the
         listener, the socket, any connection still mid-handshake, any link this
-        endpoint refused and is still closing, and any association adopted so
-        late that the sweep had already passed it. Nobody else owns those.
+        endpoint refused and is still closing, and any association whose actor
+        never released it. Nobody else owns those.
         """
         if self._closed:
             return
@@ -844,10 +861,11 @@ class RemoteEndpoint:
             self._listener.close()
         await self._drain_held()
         # An association whose actor stopped normally took itself out of this
-        # table on the way, so whatever is left was adopted after the stop
-        # sweep had passed and will get no `PostStop` to close its link. Close
-        # it here, or the socket is left for the garbage collector.
-        for association in list(self._associations.values()):
+        # set on the way. Whatever is left was adopted after the stop sweep
+        # had passed, or had its actor cancelled at the shutdown deadline, and
+        # will get no `PostStop` to close its link. Close it here, or the
+        # socket is left for the garbage collector.
+        for association in list(self._unreleased):
             with contextlib.suppress(OSError, asyncio.CancelledError):
                 await association.detach()
         if server is not None:
