@@ -13,13 +13,15 @@ log.
 
 import time
 from collections.abc import Callable, Iterator
-from typing import Annotated, Any, TypeAlias
+from datetime import timedelta
+from typing import Annotated, Any, NoReturn, TypeAlias
 
 from pydantic import PlainValidator, SerializeAsAny
 
 from tapio.actor.events import Subscription
 from tapio.actor.path import ActorPath
 from tapio.actor.ref import ActorRef
+from tapio.errors import AskTargetTerminated, AskTargetUnreachable
 from tapio.logging import runtime_logger
 from tapio.message import Message
 from tapio.remote.address import Address
@@ -350,6 +352,9 @@ class DeadLetterRef(ActorRef[Any]):
     system this one has no link to. Resolution has to return something that
     can be told messages, because `tell` is total and a ref is a handle rather
     than a claim that the target is alive.
+
+    An ask is different, because its caller is waiting for a reply. It fails
+    at once, with the error an ask through the live ref would have raised.
     """
 
     __slots__ = ("_dead_letters", "_home", "_peer", "_reason")
@@ -405,3 +410,36 @@ class DeadLetterRef(ActorRef[Any]):
             message: The undelivered message.
         """
         self.tell(message)
+
+    async def ask(
+        self,
+        make: Callable[[ActorRef[Any]], Message],
+        *,
+        expect: type[Message],
+        timeout: timedelta | None = None,  # noqa: ASYNC109 - the ask deadline
+    ) -> NoReturn:
+        """Fail at once, because nothing here can reply.
+
+        No request is built, so there is no dead letter either. The caller
+        holds the error, and an ask to a stopped actor through its own ref
+        behaves the same way.
+
+        Args:
+            make: Builds the request. Never called.
+            expect: The reply type, which only a reply would be checked
+                against.
+            timeout: How long to wait. Not used, since there is no wait.
+
+        Raises:
+            AskTargetTerminated: If the path is one of this system's own. No
+                live actor answers to it.
+            AskTargetUnreachable: If the path is on another system. There is
+                no link to it, so the actor may well be running.
+        """
+        if self._peer is None:
+            msg = f"{self.path} cannot answer an ask: no live actor is there"
+            raise AskTargetTerminated(msg)
+        msg = (
+            f"{self.path} cannot answer an ask: this system has no link to {self._peer}"
+        )
+        raise AskTargetUnreachable(msg)

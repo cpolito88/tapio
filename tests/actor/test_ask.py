@@ -10,6 +10,7 @@ from tapio import (
     ActorRef,
     ActorSystem,
     AskTargetTerminated,
+    AskTargetUnreachable,
     AskTimeoutError,
     AskTypeError,
     Behavior,
@@ -19,9 +20,10 @@ from tapio import (
     Message,
     MessageTypeError,
 )
-from tapio.actor import ActorContext
+from tapio.actor import ActorContext, ActorPath
 from tapio.actor.mailbox import MailboxConfig, OverflowStrategy
 from tapio.errors import MailboxFullError
+from tapio.remote.address import Address
 from tapio.testkit import (
     IsolatedTapioSettings,
     assert_no_leaked_tasks,
@@ -57,6 +59,12 @@ class Silence(Message):
     """Ask for nothing to happen, which is what makes a timeout testable."""
 
     reply_to: ActorRef[Answer]
+
+
+class Forwarded(Message):
+    """Carries a ref to a worker, which may stop before it is read."""
+
+    worker: ActorRef[Query]
 
 
 Request = Query | Silence
@@ -309,6 +317,41 @@ async def test_asking_an_already_stopped_actor_fails_at_once(system: ActorSystem
     assert "gone" in str(caught.value)
 
 
+async def test_a_decoded_ref_to_a_stopped_actor_fails_an_ask_like_the_live_one(
+    system: ActorSystem,
+):
+    letters: list[DeadLetter] = []
+    ref = system.spawn(responder(), name="gone")
+    ref.tell(Query(value=0, reply_to=system.spawn(discarding(), name="sink")))
+    await eventually(lambda: system.refs.lookup(ref.path) is None)
+    system.dead_letters.subscribe(letters.append)
+    with system.as_deserialization_context():
+        decoded = Forwarded.model_validate_json(
+            Forwarded(worker=ref).model_dump_json()
+        ).worker
+    assert decoded == ref
+    assert decoded is not ref
+
+    for target in (ref, decoded):
+        with pytest.raises(AskTargetTerminated, match="gone"):
+            await target.ask(lambda reply_to: Query(reply_to=reply_to), expect=Answer)
+
+    # The caller has the error, so neither ask also reports a dead letter.
+    assert letters == []
+
+
+async def test_asking_a_system_there_is_no_link_to_is_unreachable(
+    system: ActorSystem,
+):
+    elsewhere = Address(system="elsewhere", host="127.0.0.1", port=25520)
+    ref: ActorRef[Query] = system.resolve_path(
+        elsewhere, ActorPath.root("elsewhere").child("user").child("worker")
+    )
+
+    with pytest.raises(AskTargetUnreachable, match="no link to"):
+        await ref.ask(lambda reply_to: Query(reply_to=reply_to), expect=Answer)
+
+
 async def test_a_reply_of_the_wrong_type_raises_in_the_asker(system: ActorSystem):
     """Naming both types, since the asker cannot see the responder's code."""
     ref = system.spawn(wrong_replier(), name="confused")
@@ -491,8 +534,6 @@ async def test_ask_refuses_to_run_off_the_loop(system: ActorSystem):
 
 def test_the_base_ref_cannot_ask():
     """The API is on the abstract ref, and says why it cannot serve it."""
-    from tapio.actor import ActorPath
-
     ref: ActorRef[Query] = ActorRef(ActorPath.root("sys").child("user"))
 
     with pytest.raises(NotImplementedError, match="cannot deliver"):
