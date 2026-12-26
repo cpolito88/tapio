@@ -302,9 +302,9 @@ class ClusterSettings(BaseSettings):
     down_after: timedelta = timedelta(seconds=7)
     """How long an unreachable split must hold still before a strategy acts.
 
-    Downing cannot be taken back, so it waits for the split to settle: the set
-    of unreachable members has to stay the same for this long before the leader
-    downs anybody. A shorter disturbance, a pause or a link that flaps, is
+    Downing cannot be taken back, so it waits for the split to settle: the
+    members this side cannot reach have to stay the same for this long before
+    anybody is downed. A shorter disturbance, a pause or a link that flaps, is
     ridden out rather than resolved. Only consulted when a downing strategy is
     configured, and measured from when the split was first seen, so the whole
     wait before a member is downed is this on top of `unreachable_after`. Set

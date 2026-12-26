@@ -19,6 +19,14 @@ oldest member", therefore names the *same* winner on both sides without either
 side saying a word. The loser downs itself and shuts down; the winner downs the
 loser and carries on. One decision, computed twice, agreeing.
 
+**The daemon draws the split, not the claims in the gossip.** A claim that
+crossed just before the cut stays in the view, and its author can no longer
+take it back, so a side that read the claims would find its own members among
+the unreachable. A strategy is therefore given a view in which the unreachable
+members are the ones that have stopped seeing what this side gossips. One
+broken link between two members that both still hear the others is not a split,
+and no strategy is asked about it.
+
 **The two views are mirror images only up to what was in flight when the split
 came.** A join, a leave and each step the leader takes travel by gossip, so a
 split can leave one of them on one side only. One side may then know a joiner
@@ -115,10 +123,11 @@ class DownStrategy(Protocol):
         """Return the addresses to down, given a view with unreachable members.
 
         Args:
-            state: This node's view. Called when its reachability shows at
-                least one unreachable member, and treated as stable: the daemon
-                waits for the split to settle before asking, so that a passing
-                blip is not downed.
+            state: This node's view, with the split drawn by the daemon. Its
+                reachability holds one claim for each member across the split
+                and nothing else, and there is at least one. It is treated as
+                stable: the daemon waits for the split to settle before
+                asking, so that a passing blip is not downed.
 
         Returns:
             The addresses to move to `Down`. Empty when nothing should be
@@ -137,9 +146,7 @@ def _sides(state: Gossip) -> tuple[tuple[Member, ...], tuple[Member, ...]]:
 
     Returns:
         The reachable members and the unreachable members, each in address
-        order. The unreachable side is every live observer's opinion, not just
-        this node's, so a node a peer reports unreachable lands on the
-        unreachable side even though it never reports itself unreachable.
+        order.
     """
     gone = state.unreachable
     reachable = tuple(m for m in state.alive if m.address not in gone)

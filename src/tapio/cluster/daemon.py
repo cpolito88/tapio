@@ -68,7 +68,11 @@ from tapio.cluster.messages import (
     WireMessage,
 )
 from tapio.cluster.monitor import RingMonitor, deadline_detectors, phi_detectors
-from tapio.cluster.reachability import ReachabilityStatus
+from tapio.cluster.reachability import (
+    Reachability,
+    ReachabilityRecord,
+    ReachabilityStatus,
+)
 from tapio.errors import (
     MailboxFullError,
     MessageEncodingError,
@@ -332,8 +336,9 @@ class ClusterDaemon:
         self._heard_from_anyone = False
         self._rounds = 0
         self._heartbeats = 0
-        # The split this node last saw, and when it first saw it. Downing waits
-        # for the pair to hold still, so a passing blip is ridden out.
+        # The far side of the split this node last saw, empty while it cannot
+        # tell, and when it first saw it. Downing waits for the pair to hold
+        # still, so a passing blip is ridden out.
         self._split: frozenset[str] | None = None
         self._split_since = 0.0
         # The split a strategy last raised about, so a strategy that keeps
@@ -803,7 +808,15 @@ class ClusterDaemon:
             timers.start_single(_FORM_TIMER, FormTick(), self._settings.seed_form_after)
 
     async def _gossip_once(self, ctx: ActorContext[ClusterMessage]) -> None:
-        """Send this node's view to one other member, chosen at random."""
+        """Send this node's view to one other member, chosen at random.
+
+        Every second round skips the members this node claims it cannot reach,
+        and among the rest prefers those not known to have seen the view. A
+        split is told from a broken link by who has seen the view, so that
+        news has to travel well inside `down_after`, in a cluster of three as
+        well. The other rounds choose among everybody, because a claim can be
+        out of date and a healed split has to find itself again.
+        """
         targets = [
             member.address
             for member in self._state.alive
@@ -812,16 +825,28 @@ class ClusterDaemon:
         if not targets:
             return
         self._rounds += 1
+        if self._rounds % 2:
+            heard = [address for address in targets if address not in self._claims]
+            behind = [address for address in heard if address not in self._state.seen]
+            targets = behind or heard or targets
         await self._send(ctx, self._choose(targets))
 
     async def _ask_the_seeds(
         self, ctx: ActorContext[ClusterMessage], timers: TimerScheduler[ClusterMessage]
     ) -> None:
-        """Ask every seed to let this node in, until one of them does."""
+        """Ask every seed to let this node in, until one of them does.
+
+        A node that restarted hears from the running cluster before it is let
+        in, so it asks the members it has heard of as well. Its seeds may all
+        be gone, across a split, or no more than itself. Until it is in, it
+        answers heartbeats and never counts as having seen the view, which
+        keeps its side of a split from deciding.
+        """
         if self.joined:
             timers.cancel(_JOIN_TIMER)
             return
-        for seed in self._seeds:
+        known = (member.address for member in self._state.alive)
+        for seed in dict.fromkeys((*self._seeds, *known)):
             if seed == self._address:
                 continue
             peer = await self._peer(ctx, seed)
@@ -895,17 +920,23 @@ class ClusterDaemon:
     async def _merge(
         self, ctx: ActorContext[ClusterMessage], envelope: GossipEnvelope
     ) -> None:
-        """Merge a peer's view into this node's, and answer if this one is newer."""
+        """Merge a peer's view into this node's, and answer if it has news."""
         self._heard_from_anyone = True
         merged = self._state.merge(envelope.gossip)
         self._state = (
             merged.seen_by(self._address) if self._is_member_of(merged) else merged
         )
         self._take_back_claims_never_made()
-        if self._state.version.compare(envelope.gossip.version) is Ordering.AFTER:
-            # The sender is behind, and telling it so now rather than waiting
-            # for its turn in the rotation is most of what makes convergence
-            # take rounds instead of seconds.
+        if (
+            self._state.version.compare(envelope.gossip.version) is Ordering.AFTER
+            or self._state.seen - envelope.gossip.seen
+        ):
+            # The sender is behind, or does not know everybody that has seen
+            # the view, this node to begin with. Telling it so now rather than
+            # waiting for its turn in the rotation is most of what makes
+            # convergence take rounds instead of seconds. An answer holds all
+            # that the sender said, so the exchange ends once neither end has
+            # news.
             await self._send(ctx, envelope.sender)
 
     def _take_back_claims_never_made(self) -> None:
@@ -1042,15 +1073,12 @@ class ClusterDaemon:
         would stop this daemon, and with it this node's part in the cluster, at
         the moment the split needs resolving.
 
-        A node decides only once every member it can still hear has seen its
-        current view. A view that holds still for `down_after` can still be
-        wrong about where the split runs: a member on the far side that nobody
-        on this side observes looks reachable from here. Such a member has not
-        seen this side's view since the split, because it cannot hear this
-        side. Waiting until every reachable member has seen the view stops a
-        node from counting it on this side, and from deciding under a name, or
-        a count, that belongs to the far side. It also means every node on a
-        side decides over the same view, so they reach the same verdict.
+        Where the split runs is read from who has seen the current view, not
+        from the claims alone: see
+        [_split_view][tapio.cluster.daemon.ClusterDaemon._split_view]. It has
+        to give the same far side for the whole of `down_after`. Any change to
+        the view empties the seen set, so for a round or two after one a member
+        that hears this side perfectly well can look as if it does not.
         """
         me = self.self_member
         if (
@@ -1065,37 +1093,65 @@ class ClusterDaemon:
             # A node that has already downed itself makes no more decisions:
             # it is on its way out and has nothing left to keep or sacrifice.
             return
-        unreachable = self._unreachable_alive()
+        if not self._unreachable_alive():
+            self._split = None
+            return
+        view = self._split_view()
+        far = view.unreachable if view is not None else frozenset()
         now = self._now()
-        if unreachable != self._split:
-            self._split = unreachable
+        if far != self._split:
+            self._split = far
             self._split_since = now
-        if not unreachable:
-            return
-        if now - self._split_since < self._down_after:
-            return
-        if not self._side_has_seen_the_view():
+        if view is None or now - self._split_since < self._down_after:
             return
         try:
-            verdict = await self._strategy.decide(self._state)
+            verdict = await self._strategy.decide(view)
         except Exception:
-            if self._failed_split != unreachable:
-                self._failed_split = unreachable
+            if self._failed_split != far:
+                self._failed_split = far
                 _log.exception(
                     "%r failed to decide about %s; it is asked again every turn "
                     "until it answers",
                     self._strategy,
-                    ", ".join(sorted(unreachable)),
+                    ", ".join(sorted(far)),
                 )
             return
         self._apply_downing(verdict)
 
-    def _side_has_seen_the_view(self) -> bool:
-        """Whether every live member this node can hear has seen its view."""
-        gone = self._state.unreachable
-        seen = self._state.seen
-        return all(
-            m.address in seen for m in self._state.alive if m.address not in gone
+    def _split_view(self) -> Gossip | None:
+        """This node's view, with the split drawn where gossip stopped crossing.
+
+        A member that has seen the current view hears this side, whatever
+        anybody claims about it, so it is on this side. A member that has not
+        is across the split once somebody on this side claims it.
+
+        The claims alone cannot draw the line. One made across the split stays
+        in the view, and its author can no longer take it back, so a claim that
+        crossed just before the cut would put this side's own members on the
+        far side. And a claim between two members that both still hear the rest
+        of the cluster is one broken link, not a split.
+
+        Returns:
+            The view to decide over, whose only claims are this node's about
+            the far side. `None` while a member that has not seen the view is
+            claimed by nobody on this side, since it may only be slow, and
+            when every live member has seen the view, since there is no split.
+        """
+        live = frozenset(m.address for m in self._state.alive)
+        here = live & self._state.seen
+        far = live - here
+        if not far or not far <= self._state.reachability.unreachable_among(here):
+            return None
+        claims = tuple(
+            ReachabilityRecord(
+                observer=self._address,
+                observed=address,
+                status=ReachabilityStatus.UNREACHABLE,
+            )
+            for address in sorted(far)
+        )
+        return self._state.model_copy(
+            update={"reachability": Reachability(records=claims)}
         )
 
     def _unreachable_alive(self) -> frozenset[str]:
