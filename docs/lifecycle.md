@@ -77,7 +77,8 @@ keeps it outside the part of the actor that a restart runs again.
 
 A restart stops the failed incarnation's children, and the new incarnation is
 not told about it. It never watched them, so no `Terminated` for them reaches
-it. Its own `setup` spawns and watches their replacements.
+it, not even one that was already queued when the restart began. Its own
+`setup` spawns and watches their replacements.
 
 There is a fourth signal, `ChildFailed`. A child's escalated failure travels
 as one, but supervision handles it, so a signal handler never sees it.
@@ -152,8 +153,9 @@ A phase that only starts after the deadline still gives its tasks one second,
 so a quick close is not skipped because an earlier phase was slow. A task that
 raises is logged, and shutdown carries on with the next task and the next
 phase. Each phase can add at most two seconds past the deadline: one to wait,
-and one for a cancelled task to clean up. A failure that escalates past a guardian runs the phases too, since it
-shuts the system down the same way `terminate` does.
+and one for a cancelled task to clean up. A failure that escalates past a
+guardian runs the phases too, with every actor except the ones that failed
+still alive, since it shuts the system down the same way `terminate` does.
 
 A task is added before shutdown begins. `on_shutdown` raises
 `ActorSystemTerminating` once it has, and `ValueError` for a name that is

@@ -15,6 +15,7 @@ import pytest
 from tapio import ActorSystem, Behavior, Behaviors
 from tapio.actor import (
     ActorContext,
+    ActorPath,
     ActorRef,
     Backoff,
     Decision,
@@ -24,6 +25,7 @@ from tapio.actor import (
 )
 from tapio.actor.timers import TimerScheduler
 from tapio.errors import BehaviorTypeError
+from tapio.remote.address import Address
 from tapio.testkit import (
     IsolatedTapioSettings,
     ManualTime,
@@ -42,11 +44,25 @@ from tests.messages import Ping
 
 RESTART = SupervisorStrategy.restart()
 
+PEER = Address(system="test", host="127.0.0.1", port=2551)
+
 MIN_BACKOFF = timedelta(seconds=1)
 """The first wait the layered backoff test expects, named so it can assert it."""
 
 MAX_BACKOFF = timedelta(seconds=10)
 """That test's ceiling, which is where a shared restart count would head."""
+
+
+class _RefOn(ActorRef[Any]):
+    """A ref to a path on a chosen node, with nothing behind it."""
+
+    def __init__(self, address: Address, path: ActorPath) -> None:
+        super().__init__(path)
+        self._address = address
+
+    @property
+    def address(self) -> Address:
+        return self._address
 
 
 async def test_an_unsupervised_failure_stops_the_actor(system: ActorSystem):
@@ -171,6 +187,146 @@ async def test_a_restart_does_not_tell_the_new_incarnation_about_old_children(
     # The new incarnation's own watch still works.
     children[1].tell(Job(item=-1))
     await eventually(lambda: "Terminated" in seen)
+
+
+async def test_children_that_fail_together_cost_the_parent_one_restart(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    seen: list[str] = []
+    children: list[ActorRef[Job]] = []
+
+    def spawn_two(ctx: ActorContext[Job]) -> None:
+        for name, error in (("first", BoomError), ("second", OtherError)):
+            child = recording([], strategy=SupervisorStrategy.escalate(), error=error)
+            children.append(ctx.spawn(child, name=name))
+
+    once = SupervisorStrategy.restart(max_restarts=1, window=timedelta(seconds=30))
+    actor = system.spawn(
+        recording(seen, strategy=once, on_setup=spawn_two), name="parent"
+    )
+    with caplog.at_level(logging.WARNING, logger="tapio.actor"):
+        for child in list(children):
+            child.tell(Job(fail=True))
+        await eventually(lambda: len(children) == 4)
+        actor.tell(Job(item=1))
+        await eventually(lambda: "job 1" in seen)
+
+    assert seen == ["setup", "PreRestart", "setup", "job 1"]
+    # Dropped as a decision, not as information.
+    assert "/parent/second" in caplog.text
+    assert "OtherError" in caplog.text
+
+
+async def test_a_child_that_fails_while_the_restart_stops_it_costs_nothing(
+    system: ActorSystem,
+):
+    seen: list[str] = []
+    children: list[ActorRef[Job]] = []
+
+    def build(ctx: ActorContext[Job]) -> Behavior[Job]:
+        seen.append("setup")
+        child = recording([], strategy=SupervisorStrategy.escalate())
+        children.append(ctx.spawn(child, name="child"))
+
+        async def on_message(message: Job) -> Behavior[Job]:
+            if message.fail:
+                raise BoomError("boom")
+            seen.append(f"job {message.item}")
+            return Behaviors.same()
+
+        async def on_signal(ctx: ActorContext[Job], signal: Signal) -> Behavior[Job]:
+            seen.append(type(signal).__name__)
+            # The child gets its turn before the stop that follows this hook.
+            children[0].tell(Job(fail=True))
+            return Behaviors.same()
+
+        return Behaviors.receive_message(on_message, on_signal=on_signal)
+
+    actor = system.spawn(
+        Behaviors.supervise(Behaviors.setup(build)).on_failure(RESTART), name="parent"
+    )
+    actor.tell(Job(fail=True))
+    actor.tell(Job(item=1))
+    await eventually(lambda: "job 1" in seen)
+
+    assert seen == ["setup", "PreRestart", "setup", "job 1"]
+
+
+async def test_a_restart_drops_only_the_queued_deaths_of_its_children(
+    system: ActorSystem,
+):
+    seen: list[str] = []
+    dead: list[str] = []
+    children: list[ActorRef[Job]] = []
+    other = system.spawn(recording([]), name="other")
+
+    def build(ctx: ActorContext[Job]) -> Behavior[Job]:
+        seen.append("setup")
+        child = ctx.spawn(recording([]), name="child")
+        ctx.watch(child)
+        children.append(child)
+
+        async def on_message(ctx: ActorContext[Job], message: Job) -> Behavior[Job]:
+            if message.fail:
+                # Both deaths are queued before this handler fails.
+                ctx.watch(other)
+                for ref in (children[0], other):
+                    ref.tell(Job(item=-1))
+                await eventually(
+                    lambda: (
+                        not (cell_of(children[0]).is_alive or cell_of(other).is_alive)
+                    )
+                )
+                raise BoomError("boom")
+            seen.append(f"job {message.item}")
+            return Behaviors.same()
+
+        async def on_signal(ctx: ActorContext[Job], signal: Signal) -> Behavior[Job]:
+            if isinstance(signal, Terminated):
+                dead.append(signal.ref.path.name)
+            return Behaviors.same()
+
+        return Behaviors.receive(on_message, on_signal=on_signal)
+
+    actor = system.spawn(
+        Behaviors.supervise(Behaviors.setup(build)).on_failure(RESTART), name="parent"
+    )
+    actor.tell(Job(fail=True))
+    actor.tell(Job(item=1))
+    await eventually(lambda: "job 1" in seen)
+
+    # A watch on an actor that is not a child belongs to the actor, so it
+    # outlives the restart and its signal does too.
+    assert seen == ["setup", "setup", "job 1"]
+    assert dead == ["other"]
+
+
+async def test_a_restart_keeps_the_death_of_a_peers_actor_at_a_childs_path(
+    system: ActorSystem,
+):
+    dead: list[Address] = []
+
+    async def on_message(ctx: ActorContext[Job], message: Job) -> Behavior[Job]:
+        if message.fail:
+            path = ctx.path.child("child")
+            for address in (system.address, PEER):
+                cell_of(ctx.self_ref).notify_terminated(_RefOn(address, path))
+            raise BoomError("boom")
+        return Behaviors.same()
+
+    async def on_signal(ctx: ActorContext[Job], signal: Signal) -> Behavior[Job]:
+        if isinstance(signal, Terminated):
+            dead.append(signal.ref.address)
+        return Behaviors.same()
+
+    actor = system.spawn(
+        Behaviors.supervise(
+            Behaviors.receive(on_message, on_signal=on_signal)
+        ).on_failure(RESTART),
+        name="parent",
+    )
+    actor.tell(Job(fail=True))
+    await eventually(lambda: dead == [PEER])
 
 
 async def test_restart_tells_watchers_nothing(system: ActorSystem):

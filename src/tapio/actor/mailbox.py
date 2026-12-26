@@ -15,6 +15,7 @@ to application traffic only.
 import asyncio
 import contextlib
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TypeAlias
@@ -301,6 +302,22 @@ class Mailbox:
                 self._nonempty.clear()
         finally:
             self._consuming = False
+
+    def withdraw_signals(self, stale: Callable[[Signal], bool]) -> tuple[Signal, ...]:
+        """Take the queued signals a predicate picks, leaving the rest in order.
+
+        A restart uses this for signals about children the failed incarnation
+        had, which mean nothing to the one that replaces it.
+
+        Args:
+            stale: Answers whether a signal should be taken out.
+
+        Returns:
+            The signals taken out, in the order they were queued.
+        """
+        withdrawn = tuple(signal for signal in self._system if stale(signal))
+        self._system = deque(s for s in self._system if not stale(s))
+        return withdrawn
 
     def take_pending(self) -> Message | None:
         """Pop one queued user message, or `None` when the lane is empty.
