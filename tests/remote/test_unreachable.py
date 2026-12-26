@@ -1,19 +1,33 @@
 """Giving up on a peer, and what it costs to be wrong about it."""
 
+import asyncio
+from datetime import timedelta
+
 import pytest
 
 from tapio import DeadLetter, DeadLetterReason
+from tapio.actor import ActorSystem
 from tapio.errors import ActorSystemTerminating, HandshakeError
 from tapio.remote.failure import (
     DeadlineDetector,
     DownAlone,
+    PeerReachable,
     PeerUnreachable,
     PhiAccrualDetector,
 )
 from tapio.testkit import assert_no_leaked_tasks, two_nodes
 from tests.failures import eventually
 from tests.internals import endpoint
-from tests.remote.peers import GHOST, Tick, counting, dial, uri, watching
+from tests.remote.peers import (
+    GHOST,
+    Tick,
+    counting,
+    dial,
+    remoting,
+    stalled_writes,
+    uri,
+    watching,
+)
 
 
 async def test_the_detector_gives_up_only_after_the_window():
@@ -281,6 +295,90 @@ async def test_a_peer_that_comes_back_as_a_new_incarnation_replaces_the_old(alph
             # address is not frozen and the new incarnation is talked to.
             assert alpha.remote.quarantined == ()
             await eventually(lambda: alpha.remote.associations == (GHOST,))
+        finally:
+            await second.close()
+    finally:
+        await first.close()
+
+
+@pytest.mark.parametrize("uid", [1, 2])
+async def test_a_replaced_link_is_reported_over_before_its_replacement_is_up(uid: int):
+    # A write to the old link is parked, so the old association's actor stops
+    # long after the peer has dialled again. Reported then, the news would
+    # come after the new link's own, and would never be taken back.
+    with assert_no_leaked_tasks():
+        alpha = ActorSystem(
+            "alpha",
+            remoting(
+                unreachable_after=timedelta(seconds=1),
+                handshake_timeout=timedelta(milliseconds=500),
+                heartbeat_interval=timedelta(seconds=30),
+            ),
+        )
+        remote = endpoint(alpha)
+        parked = asyncio.Event()
+        remote.set_link_filter(stalled_writes(parked=parked))
+        first = await dial(alpha, uid=1)
+        try:
+            await eventually(lambda: remote.associations == (GHOST,))
+            old = remote.association_for(GHOST)
+            seen: list[str] = []
+            events: list[tuple[str, int]] = []
+            letters: list[DeadLetter] = []
+            alpha.dead_letters.subscribe(letters.append)
+            alpha.events.subscribe(
+                PeerUnreachable, lambda event: events.append(("lost", event.uid))
+            )
+            alpha.events.subscribe(
+                PeerReachable, lambda event: events.append(("found", event.uid))
+            )
+            worker = await alpha.resolve(f"{GHOST}/user/worker#1", expect=Tick)
+            watcher = alpha.spawn(watching(worker, seen), "watcher")
+            await parked.wait()
+            worker.tell(Tick(n=1))
+            remote.set_link_filter(None)
+
+            second = await dial(alpha, uid=uid)
+            try:
+                await eventually(lambda: ("found", uid) in events)
+                assert events == [("lost", 1), ("found", uid)]
+                await eventually(lambda: seen == [f"terminated {worker.path}"])
+                assert letters == []
+                watcher.tell(Tick(n=-1))
+
+                # The old actor stops at last. It has nothing left to say.
+                await eventually(lambda: len(letters) == 1, within=3.0)
+                await asyncio.sleep(0.05)
+                assert events == [("lost", 1), ("found", uid)]
+                assert seen == [f"terminated {worker.path}", "unwatched"]
+                current = remote.association_for(GHOST)
+                assert current is not None
+                assert current is not old
+                assert current.is_connected
+            finally:
+                await second.close()
+        finally:
+            await first.close()
+            await alpha.terminate()
+
+
+async def test_a_send_made_on_hearing_that_a_link_is_over_uses_the_replacement(alpha):
+    remote = endpoint(alpha)
+    first = await dial(alpha, uid=1)
+    try:
+        await eventually(lambda: remote.associations == (GHOST,))
+        worker = await alpha.resolve(f"{GHOST}/user/worker#1", expect=Tick)
+        letters: list[DeadLetter] = []
+        alpha.dead_letters.subscribe(letters.append)
+        alpha.events.subscribe(PeerUnreachable, lambda _: worker.tell(Tick(n=7)))
+
+        second = await dial(alpha, uid=2)
+        try:
+            # A second association would dial the ghost's address, where
+            # nothing listens, and lose the message.
+            frame = await asyncio.wait_for(second.read_frame(), 2.0)
+            assert b"worker" in frame
+            assert letters == []
         finally:
             await second.close()
     finally:

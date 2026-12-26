@@ -98,6 +98,8 @@ Generated from the source, so it cannot drift from what is installed.
 
 ::: tapio.remote.association
 
+::: tapio.remote.watches
+
 ::: tapio.remote.endpoint.RemoteEndpoint
 
 ::: tapio.remote.ref.RemoteRef

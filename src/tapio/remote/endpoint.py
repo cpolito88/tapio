@@ -453,6 +453,7 @@ class RemoteEndpoint:
             self.close_link_later(link, peer)
             return
         existing = self._live(peer)
+        over = ""
         if existing is not None:
             if existing.peer_uid not in (0, uid):
                 # A different incarnation answers to that address, so the peer
@@ -467,7 +468,7 @@ class RemoteEndpoint:
                     uid,
                     existing.peer_uid,
                 )
-                existing.close(f"{peer} restarted as incarnation {uid}")
+                over = f"{peer} restarted as incarnation {uid}"
             elif _wins(existing.initiator, peer):
                 _log.debug("closing a second link from %s; ours won", peer)
                 self.close_link_later(link, peer)
@@ -478,7 +479,7 @@ class RemoteEndpoint:
                 # every watch with it. Keeping this end would keep watches the
                 # peer no longer knows about, and their watchers would never
                 # hear anything.
-                existing.close(f"{peer} dialled again, so the old link is over")
+                over = f"{peer} dialled again, so the old link is over"
             else:
                 _log.debug("taking the link %s dialled; theirs won", peer)
                 existing.adopt(link, uid)
@@ -486,6 +487,13 @@ class RemoteEndpoint:
         self._start_association(
             Association(host=self, peer=peer, initiator=peer, link=link, uid=uid)
         )
+        if existing is not None:
+            # After the replacement is in the table. Closing publishes
+            # `PeerUnreachable`, and a subscriber that answers it with a send
+            # to this peer would otherwise dial a second association. The new
+            # one cannot say `PeerReachable` before this returns, because it
+            # says so from a task of its own.
+            existing.close(over)
 
     def wrap(self, link: FrameLink) -> Link:
         """Put whatever sits between this system and its sockets in the way.
