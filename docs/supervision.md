@@ -37,6 +37,17 @@ stopped, and the timers it started under a new key are cancelled. Otherwise a
 child would keep its name, and the next attempt at the same build would fail
 on that name.
 
+Two mistakes that do not look like exceptions are failures too, and supervision
+decides about them the same way:
+
+- A message handler that returns something other than a behavior, usually
+  because it forgot `return Behaviors.same()`. The failure is a
+  `BehaviorTypeError`.
+- A handler that awaited a task or a future somebody else cancelled. The
+  failure is a `RuntimeError` with the `CancelledError` as its cause.
+  Cancelling the actor itself, as shutdown does past its deadline, still stops
+  it with no decision taken.
+
 ## What a restart does, exactly
 
 This is the table worth knowing before choosing `restart()`.

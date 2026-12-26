@@ -92,6 +92,8 @@ def construct(behavior: Behavior[T], host: ConstructionHost[T]) -> Constructed[T
     Raises:
         BehaviorTypeError: If the wrappers are still coming after
             `MAX_SETUP_DEPTH` rounds, which is a factory that returns itself.
+            Also if a handler or a factory returned something that is not a
+            behavior, such as the `None` of a missing `return`.
         Exception: Whatever a factory raised.
     """
     supervision: list[SuperviseBehavior[Any]] = []
@@ -109,8 +111,20 @@ def construct(behavior: Behavior[T], host: ConstructionHost[T]) -> Constructed[T
         elif isinstance(behavior, UnstashBehavior):
             host.unstash(behavior.buffer)
             behavior = behavior.behavior
-        else:
+        elif isinstance(behavior, Behavior):
             return Constructed(behavior, tuple(supervision))
+        else:
+            # The annotations rule this out, so mypy calls it unreachable. A
+            # handler nobody type-checks gets here by forgetting its `return`.
+            # Read as `same()`, that would hide a branch that was meant to
+            # return `stopped()`.
+            msg = (  # type: ignore[unreachable]
+                f"{host.ctx.path}: expected a Behavior, got {behavior!r}. A "
+                "handler returns what the actor does next, and one with nothing "
+                "to change returns Behaviors.same(). A factory returns the "
+                "behavior it built."
+            )
+            raise BehaviorTypeError(msg)
         rounds += 1
         if rounds > MAX_SETUP_DEPTH:
             msg = (
