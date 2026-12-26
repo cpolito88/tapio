@@ -11,13 +11,20 @@ from tapio import (
     ActorSystemTerminating,
     Behavior,
     Behaviors,
+    Message,
     SupervisorStrategy,
     TapioSettings,
 )
-from tapio.actor import ActorContext, PostStop, Signal
-from tapio.actor.shutdown import CANCEL_GRACE, ShutdownPhase, ShutdownTask
+from tapio.actor import ActorContext, ActorRef, PostStop, Signal
+from tapio.actor.shutdown import (
+    BEFORE_THE_TREE,
+    CANCEL_GRACE,
+    ShutdownPhase,
+    ShutdownTask,
+)
 from tapio.testkit import ManualTime, assert_no_leaked_tasks
-from tests.failures import BoomError, Job
+from tests.failures import BoomError, Job, eventually
+from tests.internals import cell_of
 
 TIMEOUT = timedelta(seconds=10)
 GRACE = timedelta(seconds=CANCEL_GRACE)
@@ -250,6 +257,91 @@ async def test_a_failure_that_reaches_a_guardian_runs_the_phases_too():
             await system.when_terminated()
 
     assert seen == ["pool"]
+
+
+class Flush(Message):
+    """Asks an actor whether it is still there to answer."""
+
+    reply_to: ActorRef[Job]
+
+
+async def _answer(message: Flush) -> Behavior[Flush]:
+    message.reply_to.tell(Job())
+    return Behaviors.same()
+
+
+async def test_actors_still_answer_in_the_phases_after_a_guardian_failure():
+    seen: list[str] = []
+
+    async def on_message(message: Job) -> Behavior[Job]:
+        raise BoomError("escalated")
+
+    with assert_no_leaked_tasks():
+        system = system_with()
+        store = system.spawn(Behaviors.receive_message(_answer), "store")
+        # Under the guardian that does not fail, which has to wait as well.
+        aside = system.spawn_system_actor(Behaviors.receive_message(_answer), "aside")
+
+        def flushing(phase: ShutdownPhase) -> ShutdownTask:
+            async def flush() -> None:
+                for ref in (store, aside):
+                    await ref.ask(lambda to: Flush(reply_to=to), expect=Job)
+                seen.append(phase.value)
+
+            return flush
+
+        for phase in BEFORE_THE_TREE:
+            system.on_shutdown(phase, "flush", flushing(phase))
+        failing = system.spawn(
+            Behaviors.supervise(Behaviors.receive_message(on_message)).on_failure(
+                SupervisorStrategy.escalate()
+            ),
+            "failing",
+        )
+        failing.tell(Job())
+
+        with pytest.raises(BoomError):
+            await system.when_terminated()
+
+    assert seen == [phase.value for phase in BEFORE_THE_TREE]
+
+
+async def test_a_second_failure_during_the_phases_does_not_cut_them_short():
+    seen: list[str] = []
+
+    async def on_message(message: Job) -> Behavior[Job]:
+        raise BoomError(f"escalated {message.item}")
+
+    with assert_no_leaked_tasks():
+        system = system_with()
+        store = system.spawn(Behaviors.receive_message(_answer), "store")
+        first, second = (
+            system.spawn(
+                Behaviors.supervise(Behaviors.receive_message(on_message)).on_failure(
+                    SupervisorStrategy.escalate()
+                ),
+                name,
+            )
+            for name in ("first", "second")
+        )
+
+        async def fail_the_second() -> None:
+            second.tell(Job(item=2))
+            await eventually(lambda: not cell_of(second).is_alive)
+
+        async def flush() -> None:
+            await store.ask(lambda to: Flush(reply_to=to), expect=Job)
+            seen.append("flushed")
+
+        system.on_shutdown(ShutdownPhase.SERVICE_UNBIND, "fail", fail_the_second)
+        system.on_shutdown(ShutdownPhase.BEFORE_ACTORS_STOP, "flush", flush)
+        first.tell(Job(item=1))
+
+        # The first failure is the one that ended the system.
+        with pytest.raises(BoomError, match="escalated 1"):
+            await system.when_terminated()
+
+    assert seen == ["flushed"]
 
 
 async def test_a_task_cannot_be_added_once_shutdown_has_begun():

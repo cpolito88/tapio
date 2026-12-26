@@ -107,6 +107,11 @@ what went wrong. When a subtree restarts, the children are stopped and
 respawned by the re-run `setup`, while a sibling in a different subtree is
 untouched: a failure spreads exactly as far as somebody said it should.
 
+Children that fail together, because they shared a dependency that went away,
+cost the parent one restart. The first failure decides, and the restart
+replaces every child. A failure of another child that was already waiting is
+logged and dropped, since the child it was about is gone.
+
 An escalation that reaches a guardian has run out of actors willing to take
 responsibility, so the system terminates and the cause comes back out of
 `when_terminated()`. A crash that nobody handled ends the process rather than

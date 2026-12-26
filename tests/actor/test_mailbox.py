@@ -6,7 +6,7 @@ from collections.abc import Iterable
 import pytest
 
 from tapio.actor.mailbox import Envelope, Mailbox
-from tapio.actor.signals import PostStop
+from tapio.actor.signals import PostStop, PreRestart, Signal
 from tests.messages import Increment
 
 
@@ -41,6 +41,20 @@ async def test_ordering_is_preserved_within_a_lane():
     received = [await mailbox.get() for _ in range(5)]
 
     assert counts(received) == [0, 1, 2, 3, 4]
+
+
+async def test_withdrawing_signals_leaves_the_others_and_the_user_lane():
+    mailbox = Mailbox()
+    queued: list[Signal] = [PostStop(), PreRestart(), PostStop()]
+    for signal in queued:
+        mailbox.put_system(signal)
+    mailbox.put(Increment(by=1))
+
+    withdrawn = mailbox.withdraw_signals(lambda s: isinstance(s, PostStop))
+
+    assert withdrawn == (PostStop(), PostStop())
+    assert await mailbox.get() == PreRestart()
+    assert await mailbox.get() == Increment(by=1)
 
 
 async def test_a_message_appended_while_waiting_is_never_lost():

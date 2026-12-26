@@ -1238,6 +1238,7 @@ class ActorCell(Generic[T]):
         for child in list(self._children.values()):
             self.unwatch(child.ref)
         await self._stop_children(self._own_deadline())
+        self._discard_child_signals()
 
         if strategy.backoff is not None:
             delay = strategy.backoff.delay(
@@ -1263,6 +1264,44 @@ class ActorCell(Generic[T]):
         self._install_behavior(behavior)
         if directive_of(behavior) is Directive.STOPPED:
             await self._stop_self()
+
+    def _discard_child_signals(self) -> None:
+        """Drop the queued signals about the children a restart just stopped.
+
+        They were queued before the restart began, so unwatching the children
+        did not prevent them. The next incarnation would take a `ChildFailed`
+        as its own failure and restart a second time, for a child it never
+        had. It would take a `Terminated` for the death of a child it may
+        already have replaced.
+
+        Called once the children have stopped, because a child can still
+        escalate until its own stop has begun.
+        """
+        for signal in self._mailbox.withdraw_signals(self._is_about_a_child):
+            if isinstance(signal, ChildFailed):
+                # Nothing else reports this error: the child left that to
+                # whoever took the decision.
+                self._log.warning(
+                    "child %s failed too, before the restart that replaced it",
+                    signal.ref.path,
+                    exc_info=signal.error,
+                )
+
+    def _is_about_a_child(self, signal: Signal) -> bool:
+        """Whether a signal concerns a child of this actor, live or stopped.
+
+        The address is compared as well as the path. An actor on a peer can
+        have the path a child here would have, and a watch on it belongs to
+        the actor and outlives the restart.
+        """
+        if isinstance(signal, ChildFailed):
+            return True
+        # `parent` carries no uid, so this actor's own is dropped to compare.
+        return (
+            isinstance(signal, Terminated)
+            and signal.ref.address == self.address
+            and signal.ref.path.parent == self._path.with_uid(0)
+        )
 
     async def _backoff(self, seconds: float) -> bool:
         """Wait out a backoff window, staying responsive to a stop.
@@ -1325,9 +1364,13 @@ class ActorCell(Generic[T]):
             exc_info=error,
         )
         report = self._runtime.guardian_failure
-        if report is not None:
-            report(self._path, error)
-        await self._stop_self()
+        if report is None:
+            await self._stop_self()
+            return
+        # The system stops this guardian, after the shutdown phases that need
+        # the actors still running. Stopping here as well would take the whole
+        # tree down before the first of them had run.
+        report(self._path, error)
 
     def _describe_current(self) -> str:
         """Name the message being handled, for a log line about a failure."""
