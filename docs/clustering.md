@@ -260,11 +260,22 @@ is the safe direction. A `down` made on one side only is the case no count
 covers: an operator downing a member while the cluster is split can make the
 two views disagree about who is left.
 
-A node also waits, before it decides, until every member it can still hear has
-seen its current view. A far-side member that nobody on this side observes
-looks reachable from here, but it cannot have seen anything this side has
-gossiped since the split. Waiting for it keeps a node from counting it on this
-side. A strategy that raises is logged and asked again on the next turn, and
+Where the split runs is read from who has seen the current view, not from the
+claims alone. A member that has seen it hears this side, whatever anybody
+claims about it. A member that has not is across the split once somebody on
+this side claims it, and the far side has to stay the same for `down_after`
+before a node decides. The claims alone are not enough, because one that
+crossed just before the cut stays in the view of the other side, where nobody
+can take it back.
+
+So a single broken link downs nobody. If two members lose each other and both
+still hear the rest, every member goes on seeing the view through the others.
+Convergence stays blocked until the link heals or an operator downs one of the
+two. For this to hold, news of who has seen the view has to cross the cluster
+well inside `down_after`, so keep `down_after` at several times
+`gossip_interval`.
+
+A strategy that raises is logged and asked again on the next turn, and
 [LeaseMajority][tapio.cluster.downing.LeaseMajority] counts a lease that does
 not answer within its `acquire_timeout`, or that fails, as lost.
 

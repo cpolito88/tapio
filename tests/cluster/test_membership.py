@@ -437,3 +437,29 @@ async def test_a_peer_cannot_tell_a_member_to_leave():
             with pytest.raises(MessageEncodingError, match="no wire key"):
                 ref.tell(Leave(address=third.address))
             assert first.status_of(third.address) is MemberStatus.UP
+
+
+async def test_a_crashed_node_that_is_its_own_only_seed_rejoins():
+    # The running cluster gossips to the address, so the new incarnation knows
+    # better than to form a second cluster, and has no other seed to ask.
+    with assert_no_leaked_tasks():
+        async with cluster_of(2, settings=WATCHFUL) as nodes:
+            first, second = nodes
+            seeds = [first.address]
+            await asyncio.gather(*(n.cluster.join_seed_nodes(seeds) for n in nodes))
+            await eventually(lambda: second.cluster.state.converged, within=5.0)
+            old = first.member
+
+            # Cut off first, so it stops without the others hearing it leave.
+            first.faults.partition()
+            await first.system.terminate()
+            async with replacement_for(first, settings=WATCHFUL) as replacement:
+                await replacement.cluster.join_seed_nodes(
+                    seeds, timeout=timedelta(seconds=5)
+                )
+
+                assert replacement.status is MemberStatus.UP
+                await eventually(
+                    lambda: _statuses_of(second, old.uid) == [MemberStatus.REMOVED],
+                    within=5.0,
+                )

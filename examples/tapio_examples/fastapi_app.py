@@ -48,8 +48,15 @@ from tapio.errors import AskTimeoutError
 
 __all__ = ["Counted", "Hit", "Slow", "build_app", "counter", "main"]
 
-ASK_TIMEOUT = timedelta(milliseconds=100)
-"""How long a request waits for an actor before it gives up on it."""
+ASK_TIMEOUT = timedelta(seconds=2)
+"""How long a request waits for an actor before it gives up on it.
+
+Well above any pause of the process itself. A full garbage collection in a
+large process can stop everything for more than 100 ms.
+"""
+
+SLOW_TIMEOUT = timedelta(milliseconds=100)
+"""The deadline for the slow work, short so the example shows it passing."""
 
 SLOW_SECONDS = 0.3
 """How long the slow work takes: comfortably past the deadline above."""
@@ -143,7 +150,7 @@ def build_app() -> FastAPI:
             counted = await app.state.hits.ask(
                 lambda reply_to: Slow(reply_to=reply_to),
                 expect=Counted,
-                timeout=ASK_TIMEOUT,
+                timeout=SLOW_TIMEOUT,
             )
         except AskTimeoutError as error:
             # A deadline the handler owns, turned into a status code the
