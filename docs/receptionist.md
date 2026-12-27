@@ -61,7 +61,9 @@ remove it again.
 
 A subscriber is sent a listing only when the providers are different from the
 last listing it was sent. Registering a provider twice lists it once, and tells
-nobody anything the second time.
+nobody anything the second time. The exception is a subscriber that subscribes
+again: it is sent the current listing again. An actor that subscribes in its
+`setup` therefore learns the providers again after a restart.
 
 ## In a cluster
 
@@ -74,7 +76,9 @@ Each node is the only writer of its own registrations. It sends all of them to
 every other member when they change, to a member when it joins, and again every
 [receptionist_sync_interval][tapio.settings.ClusterSettings.receptionist_sync_interval].
 A node replaces what it holds for a member with each newer set it receives, so
-there is nothing to merge. The periodic send is there because a send is
+there is nothing to merge. Changes made within 50 milliseconds of each other are
+sent together, so a node that registers thousands of actors at start does not
+send its whole set once for each. The periodic send is there because a send is
 at-most-once: an update lost with a link would otherwise stay lost until the
 next change.
 

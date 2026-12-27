@@ -15,8 +15,14 @@ from tapio import (
     ServiceKey,
 )
 from tapio.actor import ActorSystem
-from tapio.cluster import MemberStatus
-from tapio.testkit import TestProbe, assert_no_leaked_tasks
+from tapio.cluster import Cluster, MemberStatus
+from tapio.cluster.receptionist import BRIDGE_NAME, _Tick
+from tapio.testkit import (
+    IsolatedRemoteSettings,
+    IsolatedTapioSettings,
+    TestProbe,
+    assert_no_leaked_tasks,
+)
 from tests.cluster.conftest import QUICK, WATCHFUL, Node, cluster_of, seeds_of
 from tests.failures import eventually
 
@@ -171,3 +177,19 @@ async def test_a_change_lost_with_the_link_is_repaired_by_the_next_sync():
             here.faults.heal()
 
             await until_listed(probe, {quotes})
+
+
+async def test_the_bridge_does_not_follow_the_default_mailbox_capacity():
+    # The daemon does not repeat a membership event that found a full mailbox,
+    # so a bounded bridge could go on listing a member that had left.
+    settings = IsolatedTapioSettings(
+        remote=IsolatedRemoteSettings(bind_port=0), default_mailbox_capacity=1
+    )
+    with assert_no_leaked_tasks():
+        async with ActorSystem("small", settings) as system:
+            Cluster(system, SYNCING)
+            bridge = system._system._children[BRIDGE_NAME].ref
+
+            # With no await between them, so they all wait in the mailbox.
+            for _ in range(5):
+                bridge.tell(_Tick())

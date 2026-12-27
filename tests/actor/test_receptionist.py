@@ -20,9 +20,15 @@ from tapio import (
     Receptionist,
     Registered,
     ServiceKey,
+    SupervisorStrategy,
 )
 from tapio.actor import ActorContext
-from tapio.actor.receptionist import PeerJoined, PeerLeft, ReceptionistEntries
+from tapio.actor.receptionist import (
+    PeerJoined,
+    PeerLeft,
+    ReceptionistEntries,
+    _Receptionist,
+)
 from tapio.testkit import (
     IsolatedRemoteSettings,
     IsolatedTapioSettings,
@@ -157,6 +163,60 @@ async def test_a_subscriber_hears_the_current_listing_then_each_change(
 
     assert first.instances(PRICING) == frozenset()
     assert second.instances(PRICING) == {quotes}
+
+
+async def test_subscribing_again_sends_the_current_listing_again(
+    system: ActorSystem,
+):
+    quotes = system.spawn(provider(), "quotes")
+    await register(system, PRICING, quotes)
+    probe: TestProbe[Listing] = TestProbe(system, Listing)
+
+    for _ in range(2):
+        system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
+        listing = await probe.expect_message_of(Listing)
+        assert listing.instances(PRICING) == {quotes}
+
+    # It is still one subscriber, so a change is told once.
+    await register(system, PRICING, system.spawn(provider(), "more"))
+    await probe.expect_message_of(Listing)
+    await probe.expect_no_message()
+
+
+class _Fail(Message):
+    """Make the subscriber raise."""
+
+
+async def test_a_subscriber_that_restarts_hears_the_current_listing(
+    system: ActorSystem,
+):
+    await register(system, PRICING, system.spawn(provider(), "quotes"))
+    lives: list[list[int]] = []
+
+    def build(ctx: ActorContext[Listing | _Fail]) -> Behavior[Listing | _Fail]:
+        heard: list[int] = []
+        lives.append(heard)
+        ctx.receptionist.tell(Receptionist.subscribe(PRICING, ctx.self_ref))
+
+        async def on_message(message: Listing | _Fail) -> Behavior[Listing | _Fail]:
+            if isinstance(message, _Fail):
+                raise RuntimeError("restart me")
+            heard.append(len(message.services))
+            return Behaviors.same()
+
+        return Behaviors.receive_message(on_message, msg_type=Listing | _Fail)
+
+    shop = system.spawn(
+        Behaviors.supervise(Behaviors.setup(build)).on_failure(
+            SupervisorStrategy.restart()
+        ),
+        "shop",
+    )
+    await eventually(lambda: lives == [[1]])
+
+    shop.tell(_Fail())
+
+    await eventually(lambda: lives == [[1], [1]])
 
 
 async def test_registering_a_provider_twice_lists_it_once(system: ActorSystem):
@@ -376,6 +436,54 @@ async def test_two_receptionists_that_know_each_other_sync_both_ways():
 
             await _eventually_found(one, {here, there})
             await _eventually_found(two, {here, there})
+
+
+@pytest.mark.parametrize("wait", [False, True], ids=["burst", "one-by-one"])
+async def test_many_registrations_are_sent_to_a_peer_together(
+    monkeypatch: pytest.MonkeyPatch, wait: bool
+):
+    # Each send holds every registration, so one per change costs the square of
+    # the burst and holds up the heartbeats on the same link.
+    versions: list[int] = []
+    send = _Receptionist._send
+
+    def counted(self: _Receptionist, *args: Any, **kwargs: Any) -> None:
+        versions.append(self._version)
+        send(self, *args, **kwargs)
+
+    with assert_no_leaked_tasks():
+        async with _remoting("one") as one, _remoting("two") as two:
+            for system in (one, two):
+                system.refs.register_well_known(system.receptionist)
+            _raw(one).tell(PeerJoined(address=str(two.address), uid=two.uid))
+            _raw(two).tell(PeerJoined(address=str(one.address), uid=one.uid))
+            providers = {one.spawn(provider(), f"quotes-{n}") for n in range(100)}
+            first = one.spawn(provider(), "first")
+            await register(one, PRICING, first)
+            await _eventually_found(two, {first})
+            monkeypatch.setattr(_Receptionist, "_send", counted)
+
+            for ref in providers:
+                if wait:
+                    await register(one, PRICING, ref)
+                else:
+                    one.receptionist.tell(Receptionist.register(PRICING, ref))
+
+            await _eventually_found(two, {first, *providers})
+            assert len(versions) < 20
+
+
+async def test_the_receptionist_does_not_follow_the_default_mailbox_capacity():
+    settings = IsolatedTapioSettings(default_mailbox_capacity=1)
+    with assert_no_leaked_tasks():
+        async with ActorSystem("small", settings) as system:
+            providers = [system.spawn(provider(), f"quotes-{n}") for n in range(5)]
+
+            # With no await between them, so they all wait in the mailbox.
+            for ref in providers:
+                system.receptionist.tell(Receptionist.register(PRICING, ref))
+
+            assert await find(system, PRICING) == set(providers)
 
 
 class _Stop(Message):

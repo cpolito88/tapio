@@ -24,6 +24,7 @@ from datetime import timedelta
 from typing import Any, final
 
 from tapio.actor.events import Subscription
+from tapio.actor.mailbox import MailboxConfig
 from tapio.actor.ref import ActorRef
 from tapio.actor.shutdown import ShutdownPhase
 from tapio.actor.system import ActorSystem
@@ -214,6 +215,9 @@ class Cluster:
                 sync_interval=self._settings.receptionist_sync_interval,
             ),
             BRIDGE_NAME,
+            # Unbounded, like the receptionist it feeds. A membership event it
+            # missed would never be sent again.
+            MailboxConfig(),
         )
         self._management: ClusterManagement | None = None
         if self._management_listener is not None and management is not None:

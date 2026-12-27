@@ -262,7 +262,11 @@ class ActorSystem:
         # found under the same path on every node, whether or not anything on
         # this one has registered yet.
         self._receptionist: ActorRef[ReceptionistCommand] = self._system.spawn(
-            receptionist(uid=self._uid), RECEPTIONIST_NAME
+            receptionist(uid=self._uid),
+            RECEPTIONIST_NAME,
+            # Unbounded, whatever the default for new mailboxes is. The cluster
+            # tells it who has left, and that is never said twice.
+            MailboxConfig(),
         )
         self._runtime.receptionist = self._receptionist
         self._remote: RemoteEndpoint | None = None
