@@ -270,8 +270,10 @@ class Supervise(Generic[T]):
 
         Args:
             strategy: What to do when a matching failure happens.
-            on: Which exceptions it governs. Anything else falls through to the
-                next wrapper out, and to `stop` if none matches.
+            on: Which exceptions it governs. The outermost wrapper is asked
+                first. What it does not govern goes to the next wrapper in, and
+                to `stop` if none matches. So wrap the general rule first and
+                the specific one around it.
 
         Returns:
             The supervised behavior, to spawn or to wrap again.

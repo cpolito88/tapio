@@ -50,6 +50,7 @@ from typing import Any, final
 from tapio.actor.behavior import Behavior, Behaviors
 from tapio.actor.context import ActorContext
 from tapio.actor.ref import ActorRef
+from tapio.actor.signals import Signal, Terminated
 from tapio.actor.timers import TimerScheduler
 from tapio.cluster.daemon import start_subscribing, subscribe_when_ready
 from tapio.cluster.events import (
@@ -121,8 +122,12 @@ def ClusterSingleton(  # noqa: N802 - a factory named as the thing it builds
     The instance is spawned fresh wherever it runs, so pass a factory such as
     `Behaviors.setup(...)`, not an already-built behavior holding state: state
     that mattered on the old host does not cross to the new one, which is the
-    honest shape of a singleton that survives its host going away. Supervise
-    `behavior` the ordinary way for failures that do not end its node.
+    honest shape of a singleton that survives its host going away.
+
+    A host starts the instance once. If the instance fails with no supervision,
+    or returns `Behaviors.stopped()`, it is not started again until another
+    node takes over, and a warning is logged. So supervise `behavior` with
+    `SupervisorStrategy.restart()`, and do not have it stop itself.
 
     Args:
         behavior: What the singleton instance does.
@@ -145,7 +150,8 @@ def _keeper(behavior: Behavior[Any], name: str) -> Behavior[_Handoff]:
     The manager cannot stop one specific child on its own, so the instance runs
     under a keeper the manager can stop: a keeper that stops takes its child
     with it, which is how a handoff ends the old instance without ending the
-    manager. The keeper does nothing else.
+    manager. The keeper also logs a warning when the instance ends by itself,
+    since the singleton then runs nowhere and nothing else would say so.
 
     Args:
         behavior: The singleton instance to run.
@@ -156,12 +162,26 @@ def _keeper(behavior: Behavior[Any], name: str) -> Behavior[_Handoff]:
     """
 
     def build(ctx: ActorContext[_Handoff]) -> Behavior[_Handoff]:
-        ctx.spawn(behavior, name)
+        ctx.watch(ctx.spawn(behavior, name))
 
         async def on_message(message: _Handoff) -> Behavior[_Handoff]:
             return Behaviors.stopped()
 
-        return Behaviors.receive_message(on_message, msg_type=_Handoff)
+        async def on_signal(
+            ctx: ActorContext[_Handoff], signal: Signal
+        ) -> Behavior[_Handoff]:
+            if isinstance(signal, Terminated):
+                _log.warning(
+                    "cluster singleton %r ended by itself on %s and is not started "
+                    "again there: it runs nowhere until another node takes over",
+                    name,
+                    ctx.self_ref.address,
+                )
+            return Behaviors.same()
+
+        return Behaviors.receive_message(
+            on_message, msg_type=_Handoff, on_signal=on_signal
+        )
 
     return Behaviors.setup(build)
 

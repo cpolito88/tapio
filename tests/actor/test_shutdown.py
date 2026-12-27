@@ -78,6 +78,35 @@ async def test_the_phases_run_in_order_around_the_tree():
     ]
 
 
+async def test_an_actor_cancelled_at_the_deadline_does_not_get_post_stop():
+    seen: list[str] = []
+    busy = asyncio.Event()
+
+    async def stuck(message: Job) -> Behavior[Job]:
+        busy.set()
+        await asyncio.Event().wait()
+        return Behaviors.same()
+
+    async def on_signal(ctx: ActorContext[Job], signal: Signal) -> Behavior[Job]:
+        seen.append(type(signal).__name__)
+        return Behaviors.same()
+
+    with assert_no_leaked_tasks():
+        system = system_with(timedelta(milliseconds=50))
+        actor = system.spawn(
+            Behaviors.receive_message(stuck, msg_type=Job, on_signal=on_signal), "stuck"
+        )
+        system.on_shutdown(
+            ShutdownPhase.CLOSE_RESOURCES, "close", recorded(seen, "closed")
+        )
+        actor.tell(Job())
+        await busy.wait()
+
+        await system.terminate()
+
+    assert seen == ["closed"]
+
+
 async def test_the_tasks_of_one_phase_run_at_the_same_time():
     first, second = asyncio.Event(), asyncio.Event()
 
