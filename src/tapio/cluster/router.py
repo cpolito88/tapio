@@ -155,6 +155,8 @@ class _GroupRouter:
         self._here = here
         self._daemon: ActorRef[Any] | None = None
         self._routees: dict[str, ActorRef[Any]] = {}
+        # Which incarnation put each routee in the pool, by address.
+        self._uids: dict[str, int] = {}
 
     async def receive(
         self,
@@ -174,7 +176,10 @@ class _GroupRouter:
             case ReachableMember():
                 await self._offer(ctx, message.member)
             case MemberRemoved():
-                self._drop(ctx, message.member)
+                # Every incarnation is reported removed, so this can be about
+                # one that the member in the pool has already replaced.
+                if self._uids.get(message.member.address) == message.member.uid:
+                    self._drop(ctx, message.member)
             case UnreachableMember():
                 self._drop(ctx, message.member)
             case _:
@@ -200,10 +205,12 @@ class _GroupRouter:
         uri = f"{member.address}{self._path}"
         routee: ActorRef[Any] = await ctx.resolve(uri, expect=cast(Any, self._msg_type))
         self._routees[member.address] = routee
+        self._uids[member.address] = member.uid
         _log.debug("group router routes to %s at %s", member.address, self._path)
 
     def _drop(self, ctx: ActorContext[Any], member: Member) -> None:
         """Take a member's routee out of the pool."""
+        self._uids.pop(member.address, None)
         if self._routees.pop(member.address, None) is not None:
             _log.debug("group router drops %s", member.address)
 

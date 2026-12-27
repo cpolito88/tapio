@@ -348,6 +348,11 @@ an event it asked for is dropped, with a warning in the log. An actor that
 does not want the events in its own type can subscribe an adapter from
 [message_adapter][tapio.actor.context.ActorContext.message_adapter] instead.
 
+A removal is reported once for each incarnation. A node that crashes and
+restarts at the same address is a new member with a new `uid`, and
+`MemberRemoved` for the old one carries the old `uid`. A subscriber that keeps
+one member per address compares the `uid` before it drops one.
+
 A subscriber hears the current membership the moment it subscribes, as the
 events that would have carried it: an actor that starts after the cluster has
 formed is told who is up before it is told what changes next. So there is no

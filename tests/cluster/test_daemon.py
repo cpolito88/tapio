@@ -1,6 +1,8 @@
-"""The daemon's subscribe retry, its downing decisions, and whose claims it keeps."""
+"""The daemon's subscribe retry, its decisions, its events and whose claims it keeps."""
 
 import asyncio
+
+import pytest
 
 from tapio import Behavior, Behaviors, Message
 from tapio.actor import ActorContext, ActorRef, ActorSystem
@@ -104,6 +106,8 @@ A = "tapio://n@127.0.0.1:2551"
 B = "tapio://n@127.0.0.1:2552"
 C = "tapio://n@127.0.0.1:2553"
 D = "tapio://n@127.0.0.1:2554"
+E = "tapio://n@127.0.0.1:2555"
+F = "tapio://n@127.0.0.1:2556"
 
 
 def deciding_daemon(
@@ -201,6 +205,168 @@ def plain_daemon(*, uid: int) -> ClusterDaemon:
         linked=lambda address: False,
         now=lambda: 0.0,
     )
+
+
+def view(*members: Member) -> Gossip:
+    """A converged view of some members, led by D when nobody else can lead."""
+    return Gossip(
+        members=members,
+        version=VectorClock().increment(D),
+        seen=frozenset(member.address for member in members),
+    )
+
+
+def member(
+    address: str, status: MemberStatus, *, uid: int = 1, up_number: int = 1
+) -> Member:
+    """One member record."""
+    return Member(address=address, uid=uid, status=status, up_number=up_number)
+
+
+def events_of(monkeypatch: pytest.MonkeyPatch, *views: Gossip) -> list[tuple[str, int]]:
+    """The kind and member uid of every event D emits as its view moves on."""
+    daemon = plain_daemon(uid=1)
+    out: list[tuple[str, int]] = []
+
+    def record(ctx: object, event: ClusterEvent) -> None:
+        about = getattr(event, "member", None)
+        if about is not None:
+            out.append((type(event).__name__, about.uid))
+
+    monkeypatch.setattr(daemon, "_deliver", record)
+    # Only a daemon with a subscriber works out events.
+    monkeypatch.setattr(daemon, "_subscribers", {"somebody": object()})
+    daemon._state = views[0]
+    for later in views[1:]:
+        before = daemon._digest()
+        daemon._state = later
+        daemon._emit(None, before)  # type: ignore[arg-type]
+    return out
+
+
+LEAVES = (
+    MemberStatus.UP,
+    MemberStatus.LEAVING,
+    MemberStatus.EXITING,
+    MemberStatus.REMOVED,
+)
+IS_DOWNED = (MemberStatus.UP, MemberStatus.DOWN, MemberStatus.REMOVED)
+
+
+@pytest.mark.parametrize("walk", [LEAVES, IS_DOWNED], ids=["leaves", "is-downed"])
+@pytest.mark.parametrize(("old", "new"), [(5, 9), (9, 5)])
+def test_a_removal_names_the_incarnation_that_was_removed(
+    monkeypatch: pytest.MonkeyPatch,
+    old: int,
+    new: int,
+    walk: tuple[MemberStatus, ...],
+) -> None:
+    # The address restarted once before, so it already has a tombstone.
+    events = events_of(
+        monkeypatch,
+        *(
+            view(
+                member(D, MemberStatus.UP),
+                member(A, MemberStatus.REMOVED, uid=old),
+                member(A, status, uid=new),
+            )
+            for status in walk
+        ),
+    )
+
+    assert [e for e in events if e[0] == "MemberRemoved"] == [("MemberRemoved", new)]
+
+
+@pytest.mark.parametrize(("old", "new"), [(5, 9), (9, 5)])
+def test_a_quick_restart_reports_the_old_incarnation_gone_before_the_new_one_up(
+    monkeypatch: pytest.MonkeyPatch, old: int, new: int
+) -> None:
+    events = events_of(
+        monkeypatch,
+        view(member(D, MemberStatus.UP), member(A, MemberStatus.UP, uid=old)),
+        view(
+            member(D, MemberStatus.UP),
+            member(A, MemberStatus.DOWN, uid=old),
+            member(A, MemberStatus.JOINING, uid=new),
+        ),
+        view(
+            member(D, MemberStatus.UP),
+            member(A, MemberStatus.REMOVED, uid=old),
+            member(A, MemberStatus.UP, uid=new),
+        ),
+    )
+
+    assert events == [("MemberRemoved", old), ("MemberUp", new)]
+
+
+def test_a_replacement_seen_only_once_it_is_up_is_still_reported_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Both incarnations are up in the two views this node saw, so comparing
+    # the status alone would miss the newcomer.
+    events = events_of(
+        monkeypatch,
+        view(member(D, MemberStatus.UP), member(A, MemberStatus.UP, uid=5)),
+        view(
+            member(D, MemberStatus.UP),
+            member(A, MemberStatus.REMOVED, uid=5),
+            member(A, MemberStatus.UP, uid=9),
+        ),
+    )
+
+    assert events == [("MemberRemoved", 5), ("MemberUp", 9)]
+
+
+def test_a_tombstone_from_before_this_node_joined_is_not_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = events_of(
+        monkeypatch,
+        Gossip(),
+        view(
+            member(A, MemberStatus.REMOVED, uid=5),
+            member(B, MemberStatus.UP, uid=7),
+            member(D, MemberStatus.JOINING),
+        ),
+    )
+
+    assert events == [("MemberUp", 7)]
+
+
+@pytest.mark.parametrize(
+    ("others", "told"),
+    [
+        # Everybody left at once. Nobody will be there to ask afterwards.
+        pytest.param(
+            (member(A, MemberStatus.REMOVED), member(E, MemberStatus.EXITING)),
+            {E},
+            id="everybody-leaves",
+        ),
+        # The one that stays cannot finish the removal of a leader that is gone.
+        pytest.param((member(E, MemberStatus.JOINING),), {E}, id="one-is-joining"),
+        # A downed member is usually dead, so it is not dialled.
+        pytest.param((member(A, MemberStatus.DOWN),), set(), id="one-is-down"),
+    ],
+)
+def test_a_leader_that_removes_itself_tells_whoever_still_needs_to_know(
+    others: tuple[Member, ...], told: set[str]
+) -> None:
+    daemon = plain_daemon(uid=1)
+    daemon._state = view(member(D, MemberStatus.EXITING), *others)
+
+    assert set(daemon._lead()) == told
+    assert status_of(daemon, D) is MemberStatus.REMOVED
+
+
+def test_a_leader_that_stays_tells_only_the_member_that_left() -> None:
+    daemon = plain_daemon(uid=1)
+    daemon._state = view(
+        member(D, MemberStatus.UP),
+        member(E, MemberStatus.EXITING),
+        member(F, MemberStatus.UP),
+    )
+
+    assert daemon._lead() == (E,)
 
 
 def after_a_restart_of_d(*, claimed_by_d: ReachabilityStatus) -> Gossip:

@@ -243,6 +243,14 @@ class _Digest:
     members: dict[str, Member]
     """The primary member at each address, by address."""
 
+    remaining: frozenset[tuple[str, int]]
+    """Every incarnation known and not yet removed, by member key.
+
+    Not only the primary one. An address keeps the tombstones of its earlier
+    incarnations, and it can hold a downed one beside its replacement, so the
+    primary member does not say which incarnation was removed.
+    """
+
     unreachable: frozenset[str]
     """The live members at least one node currently cannot hear."""
 
@@ -539,7 +547,8 @@ class ClusterDaemon:
                 self._link_changed(message)
 
         self._follow_the_ring()
-        self._lead()
+        for address in self._lead():
+            await self._send(ctx, address)
         await self._down()
         self._note_a_graceful_leave()
         self._announce_if_downed()
@@ -1022,24 +1031,45 @@ class ClusterDaemon:
             member.with_status(MemberStatus.DOWN)
         ).bumped_by(self._address)
 
-    def _lead(self) -> None:
-        """Move members along, if this node leads a view every member has seen."""
+    def _lead(self) -> tuple[str, ...]:
+        """Move members along, if this node leads a view every member has seen.
+
+        Gossip goes only to live members, so a member that has just been removed
+        would hear of it only by asking this node. That fails when this node
+        removed itself in the same step, which is what happens when every
+        member leaves at once: this daemon stops, and nobody is left to ask. So
+        the members that left are told directly. When this node is among them,
+        the members that stay are told too, since they cannot finish the
+        removal of a leader that has gone.
+
+        A member removed after it was downed is not told. It is usually dead,
+        and one that is alive hears of its downing by gossiping.
+
+        Returns:
+            The addresses to send the new view to now, before this node acts on
+            its own status. Usually none.
+        """
         if not self.joined or self._state.leader != self._address:
-            return
+            return ()
         if not self._state.converged:
-            return
+            return ()
         moved = leader_actions(self._state)
-        if moved != self._state:
-            for member in moved.members:
-                was = self._state.member(member.address)
-                if was is not None and was.status is not member.status:
-                    _log.info(
-                        "%s moves from %s to %s",
-                        member.address,
-                        was.status,
-                        member.status,
-                    )
-            self._state = moved.bumped_by(self._address)
+        if moved == self._state:
+            return ()
+        # By key, because an address can hold several incarnations.
+        before = {member.key: member.status for member in self._state.members}
+        left: list[str] = []
+        for member in moved.members:
+            was = before[member.key]
+            if was is member.status:
+                continue
+            _log.info("%s moves from %s to %s", member.address, was, member.status)
+            if was is MemberStatus.EXITING:
+                left.append(member.address)
+        self._state = moved.bumped_by(self._address)
+        if self._address in left:
+            left.extend(member.address for member in moved.alive)
+        return tuple(address for address in left if address != self._address)
 
     async def _down(self) -> None:
         """Down the losing side of a split, once a strategy says which loses.
@@ -1251,13 +1281,19 @@ class ClusterDaemon:
         """Snapshot the facts events are made from, to diff against later.
 
         Returns:
-            The snapshot, holding the primary member at each address, who is
-            unreachable, who leads, and this node's own status.
+            The snapshot, holding the primary member at each address, the
+            incarnations not yet removed, who is unreachable, who leads, and
+            this node's own status.
         """
         members = self._state.primaries()
         me = self.self_member
         return _Digest(
             members=members,
+            remaining=frozenset(
+                m.key
+                for m in self._state.members
+                if m.status is not MemberStatus.REMOVED
+            ),
             unreachable=self._unreachable_alive(),
             leader=self._state.leader,
             self_status=me.status if me is not None else None,
@@ -1277,16 +1313,22 @@ class ClusterDaemon:
         if not self._subscribers:
             return
         after = self._digest()
+        # Removals come first, one per incarnation. When an address restarts,
+        # its old incarnation can be removed in the turn its replacement comes
+        # up, and a subscriber that keeps one member per address has to drop
+        # the old one before it takes the new one. A tombstone this node never
+        # knew as a member is not news, so it is not reported.
+        for member in self._state.members:
+            if member.status is MemberStatus.REMOVED and member.key in before.remaining:
+                self._deliver(ctx, MemberRemoved(member=member))
         for address, member in after.members.items():
             was = before.members.get(address)
-            was_status = was.status if was is not None else None
+            # What another incarnation had reached says nothing about this one.
+            was_status = (
+                was.status if was is not None and was.uid == member.uid else None
+            )
             if member.status is MemberStatus.UP and was_status is not MemberStatus.UP:
                 self._deliver(ctx, MemberUp(member=member))
-            elif (
-                member.status is MemberStatus.REMOVED
-                and was_status is not MemberStatus.REMOVED
-            ):
-                self._deliver(ctx, MemberRemoved(member=member))
             elif (
                 member.status in _LEAVING_STATUSES
                 and was_status not in _LEAVING_STATUSES
