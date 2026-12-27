@@ -38,9 +38,11 @@ A node that is downed lets its instance go at once, on
 is never removed from its own view, so without this its instance would run on
 beside the successor the rest of the cluster starts.
 
-This is not a proxy. It places the instance and keeps it placed; sending to
-wherever it currently runs is a separate concern, which a group router over the
-same role answers.
+This is not a proxy. It places the instance and keeps it placed. To send to it
+from anywhere, have the instance register itself with the
+[receptionist][tapio.actor.receptionist.Receptionist] when it starts, and look
+it up or subscribe there. A group router does not work for this: it sends to
+every member of the role in turn, and only one of them hosts the instance.
 """
 
 from typing import Any, final
@@ -131,7 +133,10 @@ def ClusterSingleton(  # noqa: N802 - a factory named as the thing it builds
     Returns:
         The manager behavior, to spawn on every node.
     """
-    return _Manager(behavior, name, role).behavior()
+    # Built per actor, and again on a restart. A manager shared between two
+    # spawns of this behavior would leave the second one believing that it had
+    # already subscribed and already started the instance.
+    return Behaviors.setup(lambda ctx: _Manager(behavior, name, role).behavior())
 
 
 def _keeper(behavior: Behavior[Any], name: str) -> Behavior[_Handoff]:

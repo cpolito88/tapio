@@ -12,11 +12,24 @@ import asyncio
 
 import pytest
 
-from tapio import Behavior, Behaviors, Message
+from tapio import (
+    Behavior,
+    Behaviors,
+    Listing,
+    Message,
+    Receptionist,
+    ServiceKey,
+    SupervisorStrategy,
+    register_message,
+)
 from tapio.actor import ActorContext, Signal
 from tapio.actor.signals import PostStop
 from tapio.cluster import ClusterSingleton, KeepMajority
-from tapio.testkit import IsolatedManagementSettings, assert_no_leaked_tasks
+from tapio.testkit import (
+    IsolatedManagementSettings,
+    TestProbe,
+    assert_no_leaked_tasks,
+)
 from tests.cluster.conftest import (
     WATCHFUL,
     Node,
@@ -174,6 +187,127 @@ def managed(probe: Probe, node: Node) -> None:
         ClusterSingleton(instance(probe, node.address), name="coordinator"),
         name="singleton",
     )
+
+
+class Fail(Message):
+    """Makes the actor that receives it raise."""
+
+
+async def test_a_manager_whose_parent_restarts_runs_the_instance_again():
+    probe = Probe()
+    with assert_no_leaked_tasks():
+        async with cluster_of(1) as nodes:
+            await joined(nodes)
+            (node,) = nodes
+            # Built outside the parent, so both of its lives spawn one value.
+            manager = ClusterSingleton(instance(probe, node.address), name="one")
+
+            def build(ctx: ActorContext[Fail]) -> Behavior[Fail]:
+                ctx.spawn(manager, "singleton")
+
+                async def on_message(message: Fail) -> Behavior[Fail]:
+                    raise RuntimeError("restart me")
+
+                return Behaviors.receive_message(on_message, msg_type=Fail)
+
+            parent = node.system.spawn(
+                Behaviors.supervise(Behaviors.setup(build)).on_failure(
+                    SupervisorStrategy.restart()
+                ),
+                name="parent",
+            )
+            await eventually(lambda: probe.running == {node.address}, within=5.0)
+
+            parent.tell(Fail())
+
+            await eventually(lambda: len(probe.starts) == 2, within=5.0)
+            assert probe.running == {node.address}
+            assert probe.max_seen == 1
+
+
+async def test_one_manager_value_spawned_on_two_nodes_runs_as_two_managers():
+    starts: list[str] = []
+
+    def build(ctx: ActorContext[Ping]) -> Behavior[Ping]:
+        starts.append(str(ctx.self_ref.address))
+
+        async def on_message(message: Ping) -> Behavior[Ping]:
+            return Behaviors.same()
+
+        return Behaviors.receive_message(on_message, msg_type=Ping)
+
+    with assert_no_leaked_tasks():
+        async with cluster_of(2) as nodes:
+            await joined(nodes)
+            host, successor = sorted(nodes, key=lambda n: n.member.up_number)
+            manager = ClusterSingleton(Behaviors.setup(build), name="one")
+            for node in nodes:
+                node.system.spawn(manager, name="singleton")
+            await eventually(lambda: starts == [host.address], within=5.0)
+
+            await host.cluster.leave()
+
+            await eventually(
+                lambda: starts == [host.address, successor.address], within=5.0
+            )
+
+
+@register_message()
+class Task(Message):
+    """Work for the singleton, sent from any node."""
+
+    n: int
+
+
+TASKS = ServiceKey("singleton-tasks", Task)
+
+
+async def test_an_instance_that_registers_itself_is_reached_from_every_node():
+    # What the docs recommend in place of a proxy.
+    got: list[tuple[str, int]] = []
+
+    def build(ctx: ActorContext[Task]) -> Behavior[Task]:
+        here = str(ctx.self_ref.address)
+        ctx.receptionist.tell(Receptionist.register(TASKS, ctx.self_ref))
+
+        async def on_message(message: Task) -> Behavior[Task]:
+            got.append((here, message.n))
+            return Behaviors.same()
+
+        return Behaviors.receive_message(on_message, msg_type=Task)
+
+    with assert_no_leaked_tasks():
+        async with cluster_of(3) as nodes:
+            await joined(nodes)
+            host, successor, caller = sorted(nodes, key=lambda n: n.member.up_number)
+            for node in nodes:
+                node.system.spawn(
+                    ClusterSingleton(Behaviors.setup(build), name="one"),
+                    name="singleton",
+                )
+            listings: TestProbe[Listing] = TestProbe(caller.system, Listing)
+            caller.system.receptionist.tell(Receptionist.subscribe(TASKS, listings.ref))
+
+            async def send_to_the_instance_on(node: Node) -> None:
+                """Wait until the listing names a node's instance, and use it."""
+                async with asyncio.timeout(10):
+                    while True:
+                        listing = await listings.expect_message_of(Listing)
+                        refs = listing.instances(TASKS)
+                        if [str(ref.address) for ref in refs] == [node.address]:
+                            break
+                for ref in refs:
+                    for n in range(3):
+                        ref.tell(Task(n=n))
+
+            await send_to_the_instance_on(host)
+            await eventually(lambda: len(got) == 3, within=5.0)
+            assert got == [(host.address, n) for n in range(3)]
+
+            await host.cluster.leave()
+            await send_to_the_instance_on(successor)
+            await eventually(lambda: len(got) == 6, within=5.0)
+            assert got[3:] == [(successor.address, n) for n in range(3)]
 
 
 async def test_a_singleton_survives_its_host_restarting_at_the_same_address():
