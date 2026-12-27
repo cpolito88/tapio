@@ -211,10 +211,31 @@ class DeadLetter(Message):
     refused."""
 
 
+_LOGGED_DETAIL = 500
+"""How many characters of a detail the log shows. A subscriber gets all of it."""
+
+
+def _specifics(event: DeadLetter) -> str:
+    """Render the peer and the detail for the log, when there are any.
+
+    The detail can quote what a peer sent, so it is escaped to stay on one
+    line, and cut because a frame can be large.
+    """
+    text = f", peer {event.peer}" if event.peer is not None else ""
+    if event.detail is not None:
+        detail = event.detail
+        if len(detail) > _LOGGED_DETAIL:
+            detail = f"{detail[:_LOGGED_DETAIL]}..."
+        text += f", detail {detail!r}"
+    return text
+
+
 class DeadLetterOffice:
     """The system-wide sink for undeliverable messages.
 
-    Subscribers see every dead letter. The log gets the first few in full and
+    Subscribers see every dead letter, except one that a subscriber caused
+    while it was being told of another. That one is counted and logged only.
+    The log gets the first few in full and
     periodic summaries after that, so a hot send loop to a stopped actor costs
     a bounded number of log records instead of one per message.
     """
@@ -228,6 +249,7 @@ class DeadLetterOffice:
         "_subscribers",
         "_summary_interval",
         "_suppressed",
+        "_telling",
         "_total",
     )
 
@@ -253,6 +275,8 @@ class DeadLetterOffice:
         self._total = 0
         self._logged = 0
         self._suppressed = 0
+        # Whether the subscribers are being told of a letter right now.
+        self._telling = False
         self._last_summary = clock()
 
     @property
@@ -262,6 +286,10 @@ class DeadLetterOffice:
 
     def subscribe(self, handler: Callable[[DeadLetter], None]) -> Subscription:
         """Register a handler to receive every dead letter.
+
+        An actor's `tell` works as a handler. If that actor stops, or its
+        mailbox is full, telling it makes a dead letter in turn. No subscriber
+        is told of a letter made that way, or each would make another one.
 
         Args:
             handler: Called with each `DeadLetter`. An exception raised here
@@ -306,22 +334,32 @@ class DeadLetterOffice:
             peer=str(peer) if peer is not None else None,
             detail=detail,
         )
+        if not self._telling:
+            self._telling = True
+            try:
+                self._tell_subscribers(event)
+            finally:
+                self._telling = False
+        self._log_throttled(event)
+
+    def _tell_subscribers(self, event: DeadLetter) -> None:
+        """Call every subscriber, whatever the ones before it did."""
         for handler in list(self._subscribers.values()):
             try:
                 handler(event)
             except Exception:
                 _log.exception("a dead letter subscriber raised; continuing")
-        self._log_throttled(event)
 
     def _log_throttled(self, event: DeadLetter) -> None:
         """Log the first few in full, then one summary per interval."""
         if self._logged < self._log_first:
             self._logged += 1
             _log.warning(
-                "dead letter: %s to %s (%s)",
+                "dead letter: %s to %s (%s)%s",
                 type(event.message).__name__,
                 event.recipient,
                 event.reason,
+                _specifics(event),
             )
             return
 

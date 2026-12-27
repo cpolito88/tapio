@@ -22,6 +22,7 @@ from tapio.actor import (
 from tapio.actor.dead_letters import DeadLetterOffice
 from tapio.actor.path import ActorPath
 from tapio.errors import MailboxFullError, MessageTypeError
+from tapio.remote.address import Address
 from tapio.settings import TapioSettings
 from tapio.testkit import assert_no_leaked_tasks
 from tests.failures import eventually
@@ -117,6 +118,65 @@ def test_a_subscriber_that_raises_does_not_stop_the_others():
     assert len(seen) == 1
 
 
+def test_a_letter_a_subscriber_causes_is_counted_but_told_to_nobody(caplog):
+    sink, _ = office()
+    seen: list[DeadLetter] = []
+
+    def cause_another(event: DeadLetter) -> None:
+        # Bounded, so that a regression fails here instead of never ending.
+        if sink.total < 100:
+            sink.publish(event, a_path(), DeadLetterReason.RECIPIENT_TERMINATED)
+
+    # Several, because each could set off all the others.
+    for _ in range(5):
+        sink.subscribe(cause_another)
+    sink.subscribe(seen.append)
+
+    with caplog.at_level(logging.WARNING):
+        for n in range(2):
+            sink.publish(Ping(n=n), a_path(), DeadLetterReason.RECIPIENT_TERMINATED)
+
+    assert [letter.message for letter in seen] == [Ping(n=0), Ping(n=1)]
+    assert sink.total == 12
+    assert "dead letter: DeadLetter to" in caplog.text
+
+
+def test_the_log_names_the_peer_and_the_detail(caplog):
+    sink, _ = office()
+    peer = Address(system="far", host="127.0.0.1", port=2551)
+    with caplog.at_level(logging.WARNING):
+        sink.publish(
+            Ping(n=1),
+            a_path(),
+            DeadLetterReason.UNKNOWN_MESSAGE_TYPE,
+            peer=peer,
+            detail="no type is\nregistered as 'shop.Order'",
+        )
+        sink.publish(Ping(n=2), a_path(), DeadLetterReason.RECIPIENT_TERMINATED)
+
+    refused, plain = (record.getMessage() for record in caplog.records)
+    assert refused.endswith(
+        f"(unknown-message-type), peer {peer}, "
+        "detail \"no type is\\nregistered as 'shop.Order'\""
+    )
+    assert plain.endswith("(recipient-terminated)")
+
+
+def test_the_log_cuts_a_long_detail_and_a_subscriber_gets_it_whole(caplog):
+    sink, _ = office()
+    seen: list[DeadLetter] = []
+    sink.subscribe(seen.append)
+    detail = "x" * 100_000
+
+    with caplog.at_level(logging.WARNING):
+        sink.publish(
+            Ping(n=1), a_path(), DeadLetterReason.MALFORMED_FRAME, detail=detail
+        )
+
+    assert len(caplog.records[0].getMessage()) < 1000
+    assert seen[0].detail == detail
+
+
 def test_the_log_throttle_holds_under_a_hot_send_loop(caplog):
     sink, _clock = office(log_first=3, interval=60.0)
     with caplog.at_level(logging.WARNING):
@@ -170,6 +230,23 @@ async def test_a_tell_to_a_stopped_actor_dead_letters(system: ActorSystem):
     await asyncio.sleep(0)
 
     assert [event.reason for event in seen] == [DeadLetterReason.RECIPIENT_TERMINATED]
+
+
+async def test_a_stopped_actor_that_is_still_subscribed_causes_one_more_letter(
+    system: ActorSystem,
+):
+    async def stop(message: Ping | DeadLetter) -> Behavior[Ping | DeadLetter]:
+        return Behaviors.stopped()
+
+    audit = system.spawn(Behaviors.receive_message(stop), name="audit")
+    system.dead_letters.subscribe(audit.tell)
+    audit.tell(Ping(n=0))
+    await eventually(lambda: system.refs.lookup(audit.path) is None)
+    before = system.dead_letters.total
+
+    audit.tell(Ping(n=1))
+
+    assert system.dead_letters.total - before == 2
 
 
 async def test_a_tell_after_shutdown_says_the_system_is_gone(
