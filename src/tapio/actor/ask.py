@@ -109,6 +109,21 @@ class PromiseRef(ActorRef[R]):
         """The reply, once there is one."""
         return self._future
 
+    @property
+    def has_outcome(self) -> bool:
+        """Whether this ask was answered, or failed, before anybody gave up."""
+        return self._future.done() and not self._future.cancelled()
+
+    def discard_reply(self) -> None:
+        """Make a dead letter of a reply that the caller will never read.
+
+        A reply can be taken in the same turn of the loop in which the caller
+        is cancelled. Nobody is left to read it, as with one that arrives a
+        turn later.
+        """
+        if self.has_outcome and self._future.exception() is None:
+            self._dead_letter(self._future.result())
+
     def tell(self, message: R) -> None:
         """Reply to the ask this promise stands for.
 
@@ -205,9 +220,7 @@ class PromiseRef(ActorRef[R]):
     def _accept(self, message: R) -> None:
         """Take a reply on the system's loop, and settle the future with it."""
         if self._settled or self._future.done():
-            self._runtime.dead_letters.publish(
-                message, self.path, DeadLetterReason.ASK_SETTLED
-            )
+            self._dead_letter(message)
             return
         try:
             self._validate(message)
@@ -221,6 +234,12 @@ class PromiseRef(ActorRef[R]):
             self._future.set_exception(error)
         else:
             self._future.set_result(message)
+
+    def _dead_letter(self, message: R) -> None:
+        """Account for a reply that nobody reads."""
+        self._runtime.dead_letters.publish(
+            message, self.path, DeadLetterReason.ASK_SETTLED
+        )
 
 
 async def ask(
@@ -355,11 +374,18 @@ async def ask_through(
             async with asyncio.timeout(seconds):
                 return await promise.future
         except TimeoutError:
-            msg = (
-                f"no reply from {watched.path} within {seconds:g}s to "
-                f"{type(request).__name__}, expecting {expect.__name__}"
-            )
-            raise AskTimeoutError(msg) from None
+            if not promise.has_outcome:
+                msg = (
+                    f"no reply from {watched.path} within {seconds:g}s to "
+                    f"{type(request).__name__}, expecting {expect.__name__}"
+                )
+                raise AskTimeoutError(msg) from None
+        except asyncio.CancelledError:
+            promise.discard_reply()
+            raise
+        # The outcome and the deadline landed in one turn of the loop. The
+        # promise took the outcome first, so the caller gets it.
+        return promise.future.result()
     finally:
         # Both have to run however this ended. The promise stops accepting
         # replies, and the target stops holding a watcher for a finished ask.

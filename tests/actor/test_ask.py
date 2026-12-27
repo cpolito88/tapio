@@ -1,6 +1,8 @@
 """Tests for ask: the reply that arrives, and the four ways one does not."""
 
 import asyncio
+import time
+from collections.abc import Callable
 from datetime import timedelta
 
 import pytest
@@ -253,6 +255,98 @@ async def test_a_late_reply_dead_letters(system: ActorSystem):
     assert seen[0].message == Answer(value=3)
     assert seen[0].reason == DeadLetterReason.ASK_SETTLED
     assert "promises" in seen[0].recipient
+
+
+def keeper(kept: list[ActorRef[Answer]]) -> Behavior[Query]:
+    """Hands the test the ref to reply to, and never replies itself."""
+
+    async def on_message(message: Query) -> Behavior[Query]:
+        kept.append(message.reply_to)
+        return Behaviors.same()
+
+    return Behaviors.receive_message(on_message)
+
+
+async def ask_with_an_outcome_at_the_deadline(
+    system: ActorSystem, outcome: Callable[[ActorRef[Answer]], None]
+) -> Answer:
+    """Ask, and have an outcome and the deadline land in one turn of the loop."""
+    kept: list[ActorRef[Answer]] = []
+    ref = system.spawn(keeper(kept), name="keeper")
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    asking = asyncio.ensure_future(
+        ref.ask(
+            lambda reply_to: Query(reply_to=reply_to),
+            expect=Answer,
+            timeout=timedelta(milliseconds=100),
+        )
+    )
+    await eventually(lambda: len(kept) == 1)
+    # The loop is held up across both instants, so it runs both at once after.
+    loop.call_at(started + 0.05, time.sleep, 0.1)
+    loop.call_at(started + 0.06, outcome, kept[0])
+    return await asking
+
+
+async def test_a_reply_in_the_same_turn_as_the_deadline_is_returned(
+    system: ActorSystem,
+):
+    seen: list[DeadLetter] = []
+    system.dead_letters.subscribe(seen.append)
+
+    answer = await ask_with_an_outcome_at_the_deadline(
+        system, lambda reply_to: reply_to.tell(Answer(value=3))
+    )
+
+    assert answer == Answer(value=3)
+    assert seen == []
+
+
+async def test_a_failure_in_the_same_turn_as_the_deadline_is_raised(
+    system: ActorSystem,
+):
+    def reply_wrongly(reply_to: ActorRef[Answer]) -> None:
+        reply_to.tell(Surprise())  # type: ignore[arg-type]
+
+    with pytest.raises(AskTypeError):
+        await ask_with_an_outcome_at_the_deadline(system, reply_wrongly)
+
+
+async def test_a_reply_in_the_same_turn_as_a_cancel_dead_letters(system: ActorSystem):
+    seen: list[DeadLetter] = []
+    system.dead_letters.subscribe(seen.append)
+    kept: list[ActorRef[Answer]] = []
+    ref = system.spawn(keeper(kept), name="keeper")
+    asking = asyncio.ensure_future(
+        ref.ask(lambda reply_to: Query(reply_to=reply_to), expect=Answer)
+    )
+    await eventually(lambda: len(kept) == 1)
+
+    kept[0].tell(Answer(value=3))
+    asking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asking
+
+    assert [(letter.message, letter.reason) for letter in seen] == [
+        (Answer(value=3), DeadLetterReason.ASK_SETTLED)
+    ]
+
+
+async def test_a_cancel_in_the_same_turn_as_a_failure_is_still_a_cancel(
+    system: ActorSystem,
+):
+    kept: list[ActorRef[Answer]] = []
+    ref = system.spawn(keeper(kept), name="keeper")
+    asking = asyncio.ensure_future(
+        ref.ask(lambda reply_to: Query(reply_to=reply_to), expect=Answer)
+    )
+    await eventually(lambda: len(kept) == 1)
+
+    kept[0].tell(Surprise())  # type: ignore[arg-type]
+    asking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asking
 
 
 async def test_a_second_reply_dead_letters(system: ActorSystem):
