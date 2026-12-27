@@ -1,7 +1,8 @@
 """The receptionist: registering, finding and subscribing by service key."""
 
+import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any, cast
 
@@ -23,6 +24,8 @@ from tapio import (
     SupervisorStrategy,
 )
 from tapio.actor import ActorContext
+from tapio.actor.adapter import AdapterRef
+from tapio.actor.mailbox import MailboxConfig
 from tapio.actor.receptionist import (
     PeerJoined,
     PeerLeft,
@@ -317,6 +320,157 @@ async def test_a_message_adapter_can_subscribe(system: ActorSystem):
     await eventually(lambda: heard == [0, 1])
 
 
+async def test_a_listing_that_found_a_full_mailbox_is_sent_again(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    heard: list[int] = []
+    gate = asyncio.Event()
+
+    async def on_listing(listing: Listing) -> Behavior[Listing]:
+        heard.append(len(listing.services))
+        await gate.wait()
+        return Behaviors.same()
+
+    busy = system.spawn(
+        Behaviors.receive_message(on_listing, msg_type=Listing),
+        "busy",
+        MailboxConfig(capacity=1),
+    )
+    system.receptionist.tell(Receptionist.subscribe(PRICING, busy))
+    await eventually(lambda: heard == [0])
+
+    with caplog.at_level(logging.WARNING, logger="tapio"):
+        # The first listing fills the mailbox and the other two are refused.
+        for n in range(3):
+            await register(system, PRICING, system.spawn(provider(), f"quotes-{n}"))
+        # Long enough for it to be refused again, more than once.
+        await asyncio.sleep(0.5)
+        gate.set()
+        await eventually(lambda: heard[-1] == 3)
+
+    await asyncio.sleep(0.3)
+    assert heard == [0, 1, 3]
+    assert caplog.text.count("missed a Listing") == 1
+
+
+@pytest.mark.parametrize("ending", ["unsubscribe", "stop"])
+async def test_a_subscriber_that_missed_a_listing_and_left_is_not_tried_again(
+    system: ActorSystem, monkeypatch: pytest.MonkeyPatch, ending: str
+):
+    retries: list[set[ActorRef[Any]]] = []
+    send_missed = _Receptionist._send_missed
+
+    def counted(self: _Receptionist) -> None:
+        retries.append(set().union(*self._missed.values()))
+        send_missed(self)
+
+    monkeypatch.setattr(_Receptionist, "_send_missed", counted)
+    heard: list[int] = []
+    gate = asyncio.Event()
+
+    async def on_listing(listing: Listing) -> Behavior[Listing]:
+        heard.append(len(listing.services))
+        await gate.wait()
+        return Behaviors.stopped()
+
+    busy = system.spawn(
+        Behaviors.receive_message(on_listing, msg_type=Listing),
+        "busy",
+        MailboxConfig(capacity=1),
+    )
+    system.receptionist.tell(Receptionist.subscribe(PRICING, busy))
+    await eventually(lambda: heard == [0])
+    for n in range(2):
+        await register(system, PRICING, system.spawn(provider(), f"quotes-{n}"))
+    await eventually(lambda: len(retries) > 1 and retries[-1] == {busy})
+
+    if ending == "unsubscribe":
+        system.receptionist.tell(Receptionist.unsubscribe(PRICING, busy))
+    else:
+        gate.set()
+        await eventually(lambda: system.refs.lookup(busy.path) is None)
+    await find(system, PRICING)
+    retries.clear()
+    await asyncio.sleep(0.5)
+
+    # A retry may already have been on its way, with nobody left to try.
+    assert retries in ([], [set()])
+    gate.set()
+
+
+async def test_a_released_adapter_is_no_longer_a_provider_or_a_subscriber(
+    system: ActorSystem,
+):
+    heard: list[int] = []
+    made: list[AdapterRef[Any]] = []
+
+    def build(ctx: ActorContext[Quote]) -> Behavior[Quote]:
+        def hear(listing: Listing) -> Quote:
+            heard.append(len(listing.services))
+            return Quote()
+
+        made.append(_adapter(ctx, hear, Listing))
+        made.append(_adapter(ctx, lambda refund: Quote(), Refund))
+        return provider()
+
+    owner = system.spawn(Behaviors.setup(build), "owner")
+    await eventually(lambda: len(made) == 2)
+    listings, refunded = made
+    key = ServiceKey("refunds", Refund)
+    system.receptionist.tell(Receptionist.subscribe(PRICING, listings))
+    await register(system, key, refunded)
+    await eventually(lambda: heard == [0])
+
+    listings.release()
+    refunded.release()
+
+    assert await find(system, key) == frozenset()
+    await register(system, PRICING, system.spawn(provider(), "quotes"))
+    assert heard == [0]
+    # Nothing it holds needs the owner watched any more.
+    assert cell_of(owner).watchers == ()
+
+
+async def test_an_adapter_released_from_another_thread_is_removed(
+    system: ActorSystem,
+):
+    made: list[AdapterRef[Any]] = []
+
+    def build(ctx: ActorContext[Quote]) -> Behavior[Quote]:
+        made.append(_adapter(ctx, lambda refund: Quote(), Refund))
+        return provider()
+
+    system.spawn(Behaviors.setup(build), "owner")
+    await eventually(lambda: len(made) == 1)
+    key = ServiceKey("refunds", Refund)
+    await register(system, key, made[0])
+
+    await asyncio.to_thread(made[0].release)
+
+    await _eventually_found(system, set(), key)
+
+
+async def test_an_adapter_that_was_already_released_is_refused(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    made: list[AdapterRef[Any]] = []
+
+    def build(ctx: ActorContext[Quote]) -> Behavior[Quote]:
+        made.append(_adapter(ctx, lambda refund: Quote(), Refund))
+        return provider()
+
+    system.spawn(Behaviors.setup(build), "owner")
+    await eventually(lambda: len(made) == 1)
+    made[0].release()
+    key = ServiceKey("refunds", Refund)
+
+    with caplog.at_level(logging.WARNING, logger="tapio"):
+        system.receptionist.tell(Receptionist.register(key, made[0]))
+        assert await find(system, key) == frozenset()
+
+    assert "the adapter was released" in caplog.text
+
+
 async def test_an_actor_registers_itself_through_its_context(system: ActorSystem):
     def self_registering() -> Behavior[Quote]:
         def build(ctx: ActorContext[Quote]) -> Behavior[Quote]:
@@ -486,6 +640,15 @@ async def test_the_receptionist_does_not_follow_the_default_mailbox_capacity():
             assert await find(system, PRICING) == set(providers)
 
 
+def _adapter(
+    ctx: ActorContext[Quote], adapt: Callable[[Any], Quote], accepts: type[Message]
+) -> AdapterRef[Any]:
+    """An adapter, typed as one so that it can be released."""
+    adapter: ActorRef[Any] = ctx.message_adapter(adapt, msg_type=accepts)
+    assert isinstance(adapter, AdapterRef)
+    return adapter
+
+
 class _Stop(Message):
     """Stop the listener."""
 
@@ -546,13 +709,15 @@ def _raw(system: ActorSystem) -> ActorRef[Any]:
     return system.receptionist
 
 
-async def _eventually_found(system: ActorSystem, expected: set[ActorRef[Any]]) -> None:
+async def _eventually_found(
+    system: ActorSystem, expected: set[ActorRef[Any]], key: ServiceKey[Any] = PRICING
+) -> None:
     """Subscribe, and wait for a listing that holds what is expected."""
     probe: TestProbe[Listing] = TestProbe(system, Listing)
-    system.receptionist.tell(Receptionist.subscribe(PRICING, probe.ref))
-    seen = (await probe.expect_message_of(Listing)).instances(PRICING)
+    system.receptionist.tell(Receptionist.subscribe(key, probe.ref))
+    seen = (await probe.expect_message_of(Listing)).instances(key)
     while seen != expected:
-        seen = (await probe.expect_message_of(Listing)).instances(PRICING)
+        seen = (await probe.expect_message_of(Listing)).instances(key)
 
 
 @asynccontextmanager
