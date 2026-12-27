@@ -53,8 +53,17 @@ from the listing, and every subscriber is told. It watches every subscriber
 too, and forgets one that stops. Deregistering is only for a provider that keeps
 running and wants to stop offering the service.
 
-A message adapter works as a provider and as a subscriber. The receptionist
-watches the actor that owns it, so the adapter is removed when that actor stops.
+A message adapter works as a provider and as a subscriber. It is removed when it
+is released, or when the actor that owns it stops. A restart does neither. An
+actor that makes the adapter in its `setup` makes another one each time it
+restarts, so it should release the previous one in `PreRestart`:
+
+```python
+--8<-- "tests/docs/test_receptionist_page.py:adapter"
+```
+
+Without the release, each restart leaves one more entry for the same actor.
+
 A ref that cannot be watched, such as a dead-letter ref, is refused with a
 warning. It is never listed and gets no `Registered` reply, since nothing could
 remove it again.
@@ -64,6 +73,11 @@ last listing it was sent. Registering a provider twice lists it once, and tells
 nobody anything the second time. The exception is a subscriber that subscribes
 again: it is sent the current listing again. An actor that subscribes in its
 `setup` therefore learns the providers again after a restart.
+
+A subscriber whose mailbox is full does not lose the listing. The receptionist
+sends it the current one again until there is room. That works for a mailbox
+that refuses a message, `OverflowStrategy.FAIL`. One that drops messages does not
+tell the sender, so a listing can be lost there.
 
 ## In a cluster
 

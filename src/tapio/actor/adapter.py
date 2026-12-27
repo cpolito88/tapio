@@ -124,7 +124,7 @@ class AdapterRef(ActorRef[U_contra]):
     for as long as the actor runs.
     """
 
-    __slots__ = ("_adapt", "_cell", "_released", "_validate")
+    __slots__ = ("_adapt", "_cell", "_on_release", "_released", "_validate")
 
     def __init__(
         self,
@@ -148,6 +148,7 @@ class AdapterRef(ActorRef[U_contra]):
         self._adapt = adapt
         self._validate = validate
         self._released = False
+        self._on_release: set[Callable[[AdapterRef[Any]], None]] = set()
 
     @property
     def owner(self) -> ActorRef[Any]:
@@ -183,7 +184,27 @@ class AdapterRef(ActorRef[U_contra]):
         self._released = True
         # The registries belong to the loop. Changed from another thread, they
         # could be changed while the owner's termination walks them.
-        self._on_the_loop(self._cell.release_adapter, self.path)
+        self._on_the_loop(self._finish_release)
+
+    def notify_on_release(self, notify: Callable[["AdapterRef[Any]"], None]) -> None:
+        """Have something called when this adapter is released.
+
+        Internal, for the receptionist. An adapter cannot be watched, and
+        watching its owner says nothing about a release. Call it on the
+        system's loop. Asking twice with one callable calls it once.
+
+        Args:
+            notify: Called on the system's loop with this adapter. It is not
+                called when the owner stops, which a watch reports.
+        """
+        self._on_release.add(notify)
+
+    def _finish_release(self) -> None:
+        """Leave the ref registry and tell whoever asked. Runs on the loop."""
+        self._cell.release_adapter(self.path)
+        for notify in self._on_release:
+            notify(self)
+        self._on_release.clear()
 
     def _released_letter(self, message: Message) -> None:
         """Account for a message that arrived after the adapter was released.

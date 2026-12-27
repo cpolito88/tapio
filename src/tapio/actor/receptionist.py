@@ -348,7 +348,9 @@ class Receptionist:
         Args:
             key: The service.
             service: The provider. A message adapter works, and is removed when
-                the actor that owns it stops.
+                it is released or the actor that owns it stops. A restart does
+                neither, so an actor that makes the adapter in its `setup`
+                should release the previous one in `PreRestart`.
             reply_to: Where to send `Registered` once the provider is listed.
                 No reply when omitted.
 
@@ -406,10 +408,18 @@ class Receptionist:
         The first `Listing` is the current one, so a subscriber does not need a
         `Find` as well. After that a listing is sent only when the set of
         providers is different from the last one sent. The receptionist watches
-        the subscriber and forgets it when it stops. For a message adapter it
-        watches the actor that owns it. Subscribing again to the same key sends
-        the current listing again and changes nothing else, so an actor that
-        subscribes in its `setup` learns the providers after a restart too.
+        the subscriber and forgets it when it stops. A message adapter is
+        forgotten when it is released or the actor that owns it stops. A
+        restart does neither, so an actor that makes the adapter in its `setup`
+        should release the previous one in `PreRestart`.
+
+        Subscribing again to the same key sends the current listing again and
+        changes nothing else, so an actor that subscribes in its `setup` learns
+        the providers after a restart too.
+
+        A subscriber whose mailbox is full under `OverflowStrategy.FAIL` is sent
+        the current listing again until it takes it. Under the strategies that
+        drop a message the receptionist is not told, so a listing can be lost.
 
         Args:
             key: The service.
@@ -494,8 +504,27 @@ class _Flush(Message):
     """The receptionist's own timer tells it to send its entries to every member."""
 
 
+@final
+class _Retry(Message):
+    """The receptionist's own timer tells it to send missed listings again."""
+
+
+@final
+class _AdapterReleased(Message):
+    """An adapter that is a provider or a subscriber was released."""
+
+    ref: ActorRef[Any]
+
+
 _ReceptionistMessage: TypeAlias = (
-    ReceptionistCommand | ReceptionistEntries | PeerJoined | PeerLeft | Resync | _Flush
+    ReceptionistCommand
+    | ReceptionistEntries
+    | PeerJoined
+    | PeerLeft
+    | Resync
+    | _Flush
+    | _Retry
+    | _AdapterReleased
 )
 
 _FLUSH_TIMER = "flush"
@@ -505,6 +534,15 @@ _FLUSH_AFTER = timedelta(milliseconds=50)
 
 Short beside the gossip that spreads membership. Long enough that actors
 registering one after another, each waiting for its `Registered`, share a send.
+"""
+
+_RETRY_TIMER = "retry"
+
+_RETRY_AFTER = timedelta(milliseconds=200)
+"""How long a subscriber whose mailbox was full has before it is tried again.
+
+It is tried until it takes the listing, so this is also how often a subscriber
+that never makes room costs one refused send.
 """
 
 _WireServices: TypeAlias = dict[str, dict[str, tuple[ActorRef[Any], ...]]]
@@ -541,11 +579,15 @@ class _Receptionist:
         """Start with nothing registered and nobody to sync with."""
         self._uid = uid
         self._address = ""
+        self._self_ref: ActorRef[Any] | None = None
         self._local: dict[ServiceKey[Any], set[ActorRef[Any]]] = {}
         self._subscribers: dict[ServiceKey[Any], set[ActorRef[Any]]] = {}
         # What each subscribed key's subscribers were last told. A listing is
         # sent only when the providers differ from this.
         self._published: dict[ServiceKey[Any], frozenset[ActorRef[Any]]] = {}
+        # The subscribers whose mailbox was full when they were last sent a
+        # listing. They are sent the current one until they take it.
+        self._missed: dict[ServiceKey[Any], set[ActorRef[Any]]] = {}
         # The ref each provider or subscriber is watched through: itself, or
         # the actor that owns it when it is an adapter.
         self._watched: dict[ActorRef[Any], ActorRef[Any]] = {}
@@ -565,11 +607,13 @@ class _Receptionist:
         def with_timers(timers: TimerScheduler[Any]) -> Behavior[Any]:
             def build(ctx: ActorContext[Any]) -> Behavior[Any]:
                 self._address = str(ctx.self_ref.address)
+                self._self_ref = ctx.self_ref
 
                 async def on_message(
                     ctx: ActorContext[Any], message: Any
                 ) -> Behavior[Any]:
                     await self._receive(ctx, timers, message)
+                    self._retry_later(timers)
                     return Behaviors.same()
 
                 async def on_signal(
@@ -577,6 +621,7 @@ class _Receptionist:
                 ) -> Behavior[Any]:
                     if isinstance(signal, Terminated):
                         self._terminated(timers, signal.ref)
+                        self._retry_later(timers)
                     return Behaviors.same()
 
                 return Behaviors.receive(
@@ -599,25 +644,30 @@ class _Receptionist:
             case Deregister():
                 self._deregister(ctx, timers, message)
             case Find():
-                self._send_listing(
-                    message.reply_to, message.key, self._providers(message.key)
+                self._reply(
+                    message.reply_to,
+                    Listing(key=message.key, services=self._providers(message.key)),
                 )
             case Subscribe():
                 self._subscribe(ctx, message)
             case Unsubscribe():
                 self._unsubscribe(ctx, message.key, message.subscriber)
             case ReceptionistEntries():
-                self._entries(ctx, message)
+                self._entries(message)
             case PeerJoined():
                 await self._peer_joined(ctx, message)
             case PeerLeft():
-                self._peer_left(ctx, message)
+                self._peer_left(message)
             case Resync():
-                self._broadcast(reply=False)
+                self._broadcast()
             case _Flush():
                 # Cleared first, so a change made from here on asks for another.
                 self._flushing = False
-                self._broadcast(reply=False)
+                self._broadcast()
+            case _Retry():
+                self._send_missed()
+            case _AdapterReleased():
+                self._adapter_released(ctx, timers, message.ref)
 
     def _register(
         self, ctx: ActorContext[Any], timers: TimerScheduler[Any], message: Register
@@ -678,6 +728,7 @@ class _Receptionist:
         if subscribers is None or subscriber not in subscribers:
             return
         subscribers.discard(subscriber)
+        self._took(key, subscriber)
         if not subscribers:
             del self._subscribers[key]
             del self._published[key]
@@ -692,6 +743,17 @@ class _Receptionist:
         gone = {held for held, watched in self._watched.items() if watched == ref}
         for held in gone:
             del self._watched[held]
+        self._drop(timers, gone)
+
+    def _adapter_released(
+        self, ctx: ActorContext[Any], timers: TimerScheduler[Any], ref: ActorRef[Any]
+    ) -> None:
+        """Remove an adapter that was released while its owner keeps running."""
+        self._drop(timers, {ref})
+        self._release(ctx, ref)
+
+    def _drop(self, timers: TimerScheduler[Any], gone: set[ActorRef[Any]]) -> None:
+        """Remove some refs from every key, as providers and as subscribers."""
         changed = False
         for key, providers in list(self._local.items()):
             if providers & gone:
@@ -701,6 +763,8 @@ class _Receptionist:
                     del self._local[key]
         for key, subscribers in list(self._subscribers.items()):
             subscribers -= gone
+            for ref in gone:
+                self._took(key, ref)
             if not subscribers:
                 del self._subscribers[key]
                 del self._published[key]
@@ -713,7 +777,14 @@ class _Receptionist:
         Returns:
             Whether the ref is now watched.
         """
-        watched = ref.owner if isinstance(ref, AdapterRef) else ref
+        watched = ref
+        if isinstance(ref, AdapterRef):
+            if ref.is_released:
+                _log.warning(
+                    "the receptionist refused %s: the adapter was released", ref.path
+                )
+                return False
+            watched = ref.owner
         try:
             # Watching twice is harmless, so a ref that is both a provider and
             # a subscriber, or two adapters of one actor, share one watch.
@@ -722,7 +793,14 @@ class _Receptionist:
             _log.warning("the receptionist refused %s: %s", ref.path, error)
             return False
         self._watched[ref] = watched
+        if isinstance(ref, AdapterRef):
+            ref.notify_on_release(self._tell_of_a_release)
         return True
+
+    def _tell_of_a_release(self, ref: ActorRef[Any]) -> None:
+        """Queue the removal of an adapter that was just released."""
+        if self._self_ref is not None:
+            self._self_ref.tell(_AdapterReleased(ref=ref))
 
     def _release(self, ctx: ActorContext[Any], ref: ActorRef[Any]) -> None:
         """Drop a ref's watch, unless something still held needs it."""
@@ -776,15 +854,51 @@ class _Receptionist:
         key: ServiceKey[Any],
         services: frozenset[ActorRef[Any]],
     ) -> None:
-        """Send one listing, without letting a bad recipient stop the rest."""
-        self._reply(to, Listing(key=key, services=services))
+        """Send a subscriber a listing, and remember it if its mailbox is full."""
+        missed = to in self._missed.get(key, ())
+        if self._reply(to, Listing(key=key, services=services), again=missed):
+            self._took(key, to)
+        else:
+            self._missed.setdefault(key, set()).add(to)
 
-    def _reply(self, to: ActorRef[Any], message: Message) -> None:
+    def _took(self, key: ServiceKey[Any], subscriber: ActorRef[Any]) -> None:
+        """Stop trying to send a subscriber a listing it missed."""
+        missed = self._missed.get(key)
+        if missed is not None:
+            missed.discard(subscriber)
+            if not missed:
+                del self._missed[key]
+
+    def _retry_later(self, timers: TimerScheduler[Any]) -> None:
+        """Have the missed listings sent again, if there are any."""
+        if self._missed and not timers.is_active(_RETRY_TIMER):
+            timers.start_single(_RETRY_TIMER, _Retry(), _RETRY_AFTER)
+
+    def _send_missed(self) -> None:
+        """Send the current listing to each subscriber that missed one."""
+        for key, missed in list(self._missed.items()):
+            current = self._providers(key)
+            for subscriber in list(missed):
+                self._send_listing(subscriber, key, current)
+
+    def _reply(
+        self, to: ActorRef[Any], message: Message, *, again: bool = False
+    ) -> bool:
         """Send an answer, logging rather than raising if it cannot be taken.
 
         A recipient that does not accept the answer, or whose mailbox is full,
         is the recipient's problem. Raising here would stop the receptionist
         before it told anyone else.
+
+        Args:
+            to: Who asked.
+            message: The answer.
+            again: Whether a full mailbox was logged for it before, so that
+                trying again does not log it each time.
+
+        Returns:
+            Whether it is settled. `False` when the mailbox was full, which is
+            the one failure that sending again later can get past.
         """
         try:
             to.tell(message)
@@ -796,11 +910,14 @@ class _Receptionist:
                 error,
             )
         except MailboxFullError:
-            _log.warning(
-                "%s missed a %s: its mailbox is full",
-                to.path,
-                type(message).__name__,
-            )
+            if not again:
+                _log.warning(
+                    "%s missed a %s: its mailbox is full",
+                    to.path,
+                    type(message).__name__,
+                )
+            return False
+        return True
 
     async def _peer_joined(self, ctx: ActorContext[Any], message: PeerJoined) -> None:
         """Start syncing with a member, and ask it for what it holds."""
@@ -823,7 +940,7 @@ class _Receptionist:
             self._publish()
         self._send(peer, reply=True)
 
-    def _peer_left(self, ctx: ActorContext[Any], message: PeerLeft) -> None:
+    def _peer_left(self, message: PeerLeft) -> None:
         """Drop a member's providers, because it left or cannot be heard."""
         held = self._peers.get(message.address)
         if held is None or held.uid != message.uid:
@@ -832,7 +949,7 @@ class _Receptionist:
         if held.services:
             self._publish()
 
-    def _entries(self, ctx: ActorContext[Any], message: ReceptionistEntries) -> None:
+    def _entries(self, message: ReceptionistEntries) -> None:
         """Take a peer's registrations, if they are newer than what is held."""
         peer = self._peers.get(message.address)
         if peer is None or peer.uid != message.uid:
@@ -848,10 +965,10 @@ class _Receptionist:
         if message.reply:
             self._send(peer, reply=False)
 
-    def _broadcast(self, *, reply: bool) -> None:
+    def _broadcast(self) -> None:
         """Send this node's registrations to every peer."""
         for peer in self._peers.values():
-            self._send(peer, reply=reply)
+            self._send(peer, reply=False)
 
     def _send(self, peer: _Peer, *, reply: bool) -> None:
         """Send this node's registrations to one peer."""
