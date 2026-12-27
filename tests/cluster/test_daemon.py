@@ -1,6 +1,7 @@
 """The daemon's subscribe retry, its decisions, its events and whose claims it keeps."""
 
 import asyncio
+from typing import cast
 
 import pytest
 
@@ -8,7 +9,7 @@ from tapio import Behavior, Behaviors, Message
 from tapio.actor import ActorContext, ActorRef, ActorSystem
 from tapio.actor.events import EventStream
 from tapio.actor.timers import TimerScheduler
-from tapio.cluster.clock import VectorClock
+from tapio.cluster.clock import Ordering, VectorClock
 from tapio.cluster.daemon import ClusterDaemon, start_subscribing, subscribe_when_ready
 from tapio.cluster.downing import LeaseMajority, LocalLease
 from tapio.cluster.events import ClusterEvent, MemberUp
@@ -193,10 +194,10 @@ class _NoPeers:
         raise RefResolutionError(f"{uri} is not resolved in this test")
 
 
-def plain_daemon(*, uid: int) -> ClusterDaemon:
-    """D's daemon with no strategy, and an empty view."""
+def plain_daemon(*, uid: int, address: str = D) -> ClusterDaemon:
+    """D's daemon, or another's, with no strategy and an empty view."""
     return ClusterDaemon(
-        address=D,
+        address=address,
         uid=uid,
         refs=RefRegistry(),
         events=EventStream(),
@@ -410,3 +411,99 @@ async def test_a_claim_this_incarnation_made_survives_a_merge() -> None:
     await daemon._merge(_NoPeers(), GossipEnvelope(sender=A, gossip=gossip))  # type: ignore[arg-type]
 
     assert daemon.state.unreachable == frozenset({B})
+
+
+def incarnations(daemon: ClusterDaemon, address: str) -> dict[int, MemberStatus]:
+    """The status of every incarnation a daemon holds at an address, by uid."""
+    return {m.uid: m.status for m in daemon.state.members if m.address == address}
+
+
+async def hear(daemon: ClusterDaemon, sender: str, state: Gossip) -> None:
+    """Have a daemon merge a peer's view."""
+    await daemon._merge(
+        cast(ActorContext[ClusterMessage], _NoPeers()),
+        GossipEnvelope(sender=sender, gossip=state),
+    )
+
+
+@pytest.mark.parametrize("dead", [100, 300], ids=["lower-uid", "higher-uid"])
+@pytest.mark.parametrize(
+    "status", [MemberStatus.JOINING, MemberStatus.UP, MemberStatus.LEAVING]
+)
+async def test_a_node_downs_another_live_incarnation_of_its_address(
+    dead: int, status: MemberStatus
+) -> None:
+    daemon = plain_daemon(uid=200)
+    heard = view(
+        member(A, MemberStatus.UP),
+        member(D, MemberStatus.UP, uid=dead, up_number=2),
+        member(D, status, uid=200, up_number=3),
+    )
+
+    await hear(daemon, A, heard)
+
+    assert incarnations(daemon, D) == {dead: MemberStatus.DOWN, 200: status}
+    assert incarnations(daemon, A) == {1: MemberStatus.UP}
+    # A new version, which nobody else has seen yet, so the peers take it.
+    assert daemon.state.version.compare(heard.version) is Ordering.AFTER
+    assert daemon.state.seen == {D}
+
+
+@pytest.mark.parametrize("status", [MemberStatus.DOWN, MemberStatus.REMOVED])
+async def test_a_downed_node_leaves_its_replacement_alone(
+    status: MemberStatus,
+) -> None:
+    # The downed node was cut off, not dead, and hears of it all afterwards.
+    daemon = plain_daemon(uid=100)
+
+    await hear(
+        daemon,
+        A,
+        view(
+            member(A, MemberStatus.UP),
+            member(D, status, uid=100, up_number=2),
+            member(D, MemberStatus.UP, uid=200, up_number=3),
+        ),
+    )
+
+    assert incarnations(daemon, D) == {100: status, 200: MemberStatus.UP}
+
+
+@pytest.mark.parametrize(("dead", "running"), [(100, 200), (200, 100)])
+async def test_two_seeds_admitting_two_incarnations_end_with_one(
+    dead: int, running: int
+) -> None:
+    ctx = cast(ActorContext[ClusterMessage], _NoPeers())
+    first, second = plain_daemon(uid=1, address=A), plain_daemon(uid=1, address=B)
+    first._state = second._state = view(
+        member(A, MemberStatus.UP), member(B, MemberStatus.UP, up_number=2)
+    )
+    # The node dies after only one seed heard its join, and the other seed
+    # hears from its replacement before the two seeds gossip.
+    await first._admit(ctx, Member(address=D, uid=dead))
+    await second._admit(ctx, Member(address=D, uid=running))
+    nodes = [first, second, plain_daemon(uid=running)]
+
+    async def gossip() -> None:
+        for _ in range(8):
+            for sender in nodes:
+                for receiver in nodes:
+                    if sender is not receiver:
+                        await hear(receiver, sender.address, sender.state)
+                        receiver._lead()
+
+    await gossip()
+    for node in nodes:
+        assert node.state.converged
+        assert incarnations(node, D) == {
+            dead: MemberStatus.REMOVED,
+            running: MemberStatus.UP,
+        }
+
+    # A leave asked for by address now reaches the one that is running.
+    nodes[2]._start_leaving(D)
+    await gossip()
+    assert incarnations(first, D) == {
+        dead: MemberStatus.REMOVED,
+        running: MemberStatus.REMOVED,
+    }
