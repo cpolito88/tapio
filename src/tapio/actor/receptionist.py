@@ -39,6 +39,7 @@ import types
 import typing
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any, Final, Generic, TypeAlias, TypeVar, final, overload
 
 from pydantic import GetCoreSchemaHandler
@@ -50,6 +51,7 @@ from tapio.actor.context import ActorContext
 from tapio.actor.ref import ActorRef
 from tapio.actor.signals import Signal, Terminated
 from tapio.actor.supervision import SupervisorStrategy
+from tapio.actor.timers import TimerScheduler
 from tapio.errors import (
     MailboxFullError,
     MessageEncodingError,
@@ -405,8 +407,9 @@ class Receptionist:
         `Find` as well. After that a listing is sent only when the set of
         providers is different from the last one sent. The receptionist watches
         the subscriber and forgets it when it stops. For a message adapter it
-        watches the actor that owns it. Subscribing twice to one key is the
-        same as subscribing once.
+        watches the actor that owns it. Subscribing again to the same key sends
+        the current listing again and changes nothing else, so an actor that
+        subscribes in its `setup` learns the providers after a restart too.
 
         Args:
             key: The service.
@@ -440,10 +443,11 @@ class Receptionist:
 class ReceptionistEntries(Message):
     """Every registration one node holds, sent to the receptionist of another.
 
-    A node sends this when its registrations change, to a member that has just
-    joined, and on a fixed interval. The receiver replaces what it held for the
-    sender when the version is newer. Sending everything rather than a change
-    means a lost frame is repaired by the next one, whatever it carries.
+    A node sends this shortly after its registrations change, once for a burst
+    of changes, to a member that has just joined, and on a fixed interval. The
+    receiver replaces what it held for the sender when the version is newer.
+    Sending everything rather than a change means a lost frame is repaired by
+    the next one, whatever it carries.
     """
 
     address: str
@@ -485,9 +489,23 @@ class Resync(Message):
     """The cluster tells its receptionist to send its entries to every member."""
 
 
+@final
+class _Flush(Message):
+    """The receptionist's own timer tells it to send its entries to every member."""
+
+
 _ReceptionistMessage: TypeAlias = (
-    ReceptionistCommand | ReceptionistEntries | PeerJoined | PeerLeft | Resync
+    ReceptionistCommand | ReceptionistEntries | PeerJoined | PeerLeft | Resync | _Flush
 )
+
+_FLUSH_TIMER = "flush"
+
+_FLUSH_AFTER = timedelta(milliseconds=50)
+"""How long a change waits for others before the peers are told.
+
+Short beside the gossip that spreads membership. Long enough that actors
+registering one after another, each waiting for its `Registered`, share a send.
+"""
 
 _WireServices: TypeAlias = dict[str, dict[str, tuple[ActorRef[Any], ...]]]
 
@@ -533,6 +551,8 @@ class _Receptionist:
         self._watched: dict[ActorRef[Any], ActorRef[Any]] = {}
         self._peers: dict[str, _Peer] = {}
         self._version = 0
+        # Whether a `_Flush` is on its way.
+        self._flushing = False
 
     def behavior(self) -> Behavior[Any]:
         """Build the actor.
@@ -542,35 +562,42 @@ class _Receptionist:
         over it would forget every registration on the node.
         """
 
-        def build(ctx: ActorContext[Any]) -> Behavior[Any]:
-            self._address = str(ctx.self_ref.address)
+        def with_timers(timers: TimerScheduler[Any]) -> Behavior[Any]:
+            def build(ctx: ActorContext[Any]) -> Behavior[Any]:
+                self._address = str(ctx.self_ref.address)
 
-            async def on_message(ctx: ActorContext[Any], message: Any) -> Behavior[Any]:
-                await self._receive(ctx, message)
-                return Behaviors.same()
+                async def on_message(
+                    ctx: ActorContext[Any], message: Any
+                ) -> Behavior[Any]:
+                    await self._receive(ctx, timers, message)
+                    return Behaviors.same()
 
-            async def on_signal(
-                ctx: ActorContext[Any], signal: Signal
-            ) -> Behavior[Any]:
-                if isinstance(signal, Terminated):
-                    self._terminated(ctx, signal.ref)
-                return Behaviors.same()
+                async def on_signal(
+                    ctx: ActorContext[Any], signal: Signal
+                ) -> Behavior[Any]:
+                    if isinstance(signal, Terminated):
+                        self._terminated(timers, signal.ref)
+                    return Behaviors.same()
 
-            return Behaviors.receive(
-                on_message, _ReceptionistMessage, on_signal=on_signal
-            )
+                return Behaviors.receive(
+                    on_message, _ReceptionistMessage, on_signal=on_signal
+                )
 
-        return Behaviors.supervise(Behaviors.setup(build)).on_failure(
+            return Behaviors.setup(build)
+
+        return Behaviors.supervise(Behaviors.with_timers(with_timers)).on_failure(
             SupervisorStrategy.resume(), on=TapioError
         )
 
-    async def _receive(self, ctx: ActorContext[Any], message: Any) -> None:
+    async def _receive(
+        self, ctx: ActorContext[Any], timers: TimerScheduler[Any], message: Any
+    ) -> None:
         """Handle one message."""
         match message:
             case Register():
-                self._register(ctx, message)
+                self._register(ctx, timers, message)
             case Deregister():
-                self._deregister(ctx, message)
+                self._deregister(ctx, timers, message)
             case Find():
                 self._send_listing(
                     message.reply_to, message.key, self._providers(message.key)
@@ -587,22 +614,30 @@ class _Receptionist:
                 self._peer_left(ctx, message)
             case Resync():
                 self._broadcast(reply=False)
+            case _Flush():
+                # Cleared first, so a change made from here on asks for another.
+                self._flushing = False
+                self._broadcast(reply=False)
 
-    def _register(self, ctx: ActorContext[Any], message: Register) -> None:
+    def _register(
+        self, ctx: ActorContext[Any], timers: TimerScheduler[Any], message: Register
+    ) -> None:
         """List a provider, watching it so that it is removed when it stops."""
         if not self._watch(ctx, message.service):
             return
         providers = self._local.setdefault(message.key, set())
         if message.service not in providers:
             providers.add(message.service)
-            self._changed(ctx)
+            self._changed(timers)
         if message.reply_to is not None:
             self._reply(
                 message.reply_to,
                 Registered(key=message.key, service=message.service),
             )
 
-    def _deregister(self, ctx: ActorContext[Any], message: Deregister) -> None:
+    def _deregister(
+        self, ctx: ActorContext[Any], timers: TimerScheduler[Any], message: Deregister
+    ) -> None:
         """Remove a provider that asked to be removed."""
         providers = self._local.get(message.key)
         if providers is not None and message.service in providers:
@@ -610,7 +645,7 @@ class _Receptionist:
             if not providers:
                 del self._local[message.key]
             self._release(ctx, message.service)
-            self._changed(ctx)
+            self._changed(timers)
         if message.reply_to is not None:
             self._reply(
                 message.reply_to,
@@ -622,6 +657,9 @@ class _Receptionist:
         subscriber = message.subscriber
         subscribers = self._subscribers.get(message.key, set())
         if subscriber in subscribers:
+            # A restarted actor keeps its ref and subscribes again from its
+            # `setup`, knowing nothing of what it was told before.
+            self._send_listing(subscriber, message.key, self._providers(message.key))
             return
         if not self._watch(ctx, subscriber):
             return
@@ -645,7 +683,7 @@ class _Receptionist:
             del self._published[key]
         self._release(ctx, subscriber)
 
-    def _terminated(self, ctx: ActorContext[Any], ref: ActorRef[Any]) -> None:
+    def _terminated(self, timers: TimerScheduler[Any], ref: ActorRef[Any]) -> None:
         """Remove every provider and subscriber that the stopped actor was.
 
         That is the actor itself and every adapter it owned. The watch ended
@@ -667,7 +705,7 @@ class _Receptionist:
                 del self._subscribers[key]
                 del self._published[key]
         if changed:
-            self._changed(ctx)
+            self._changed(timers)
 
     def _watch(self, ctx: ActorContext[Any], ref: ActorRef[Any]) -> bool:
         """Watch a provider or subscriber, or say why it cannot be watched.
@@ -708,10 +746,18 @@ class _Receptionist:
             found.update(peer.services.get(wire_key, ()))
         return frozenset(found)
 
-    def _changed(self, ctx: ActorContext[Any]) -> None:
-        """This node's own registrations changed: tell the peers and listeners."""
+    def _changed(self, timers: TimerScheduler[Any]) -> None:
+        """This node's own registrations changed: tell the peers and listeners.
+
+        Listeners are told now. The peers are told a moment later, once for
+        every change made until then. Each send carries everything this node
+        holds, so a send per change would make a burst of registrations cost
+        its square, and hold up the heartbeats that share the link.
+        """
         self._version += 1
-        self._broadcast(reply=False)
+        if self._peers and not self._flushing:
+            self._flushing = True
+            timers.start_single(_FLUSH_TIMER, _Flush(), _FLUSH_AFTER)
         self._publish()
 
     def _publish(self) -> None:

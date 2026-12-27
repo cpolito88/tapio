@@ -412,6 +412,10 @@ class TapioSettings(BaseSettings):
     default_mailbox_capacity: Annotated[int, Field(ge=1)] | None = None
     """User-lane capacity for new mailboxes; `None` means unbounded.
 
+    The receptionist does not follow it. Its mailbox is unbounded, because the
+    cluster tells it which members have left through the same lane, and one
+    such message refused would leave their providers listed for good.
+
     The system lane is always unbounded, whatever this says: a capacity limit
     that could refuse a stop signal would make shutdown unreliable.
     """
