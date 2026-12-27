@@ -199,7 +199,8 @@ For anything beyond one machine:
   it was easier.
 - The port reachable only from the services that need it, at the network
   level, because tapio has no per-peer allowlist.
-- `max_frame_bytes` no larger than your largest legitimate message.
+- `max_frame_bytes` no larger than your largest legitimate message. It cannot be
+  under 1024, since the handshake has to fit.
 - Spawner allowlists reviewed the way you would review a public endpoint,
   because that is what they are.
 - The management port, if one is open, on loopback or behind a sidecar, with a
