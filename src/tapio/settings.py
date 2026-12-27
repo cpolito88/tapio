@@ -54,6 +54,18 @@ somewhere far from the setting that caused it.
 """
 
 
+def _refuse_negative(duration: timedelta) -> timedelta:
+    """Refuse a duration below zero, where zero means not waiting at all."""
+    if duration < timedelta(0):
+        msg = f"must not be negative, got {duration}"
+        raise ValueError(msg)
+    return duration
+
+
+_NotNegative = Annotated[timedelta, AfterValidator(_refuse_negative)]
+"""A wait that may be zero, checked where the configuration is written."""
+
+
 class TLSSettings(BaseSettings):
     """Certificates for a link, and optionally for the peer on the other end.
 
@@ -117,8 +129,12 @@ class RemoteSettings(BaseSettings):
     canonical_port: int | None = None
     """The port peers dial. `bind_port` when omitted."""
 
-    max_frame_bytes: int = 4 * 1024 * 1024
-    """Refuse a frame larger than this, before its body is read."""
+    max_frame_bytes: Annotated[int, Field(ge=1024)] = 4 * 1024 * 1024
+    """Refuse a frame larger than this, before its body is read.
+
+    At least 1024, because the handshake that opens a link has to fit. Under a
+    limit it does not fit in, no link ever opens.
+    """
 
     secret: _Secret | None = None
     """The shared secret both ends prove they hold during the handshake.
@@ -132,7 +148,7 @@ class RemoteSettings(BaseSettings):
     tls: TLSSettings | None = None
     """Certificates for the link, or `None` for plaintext."""
 
-    handshake_timeout: timedelta = timedelta(seconds=5)
+    handshake_timeout: _Positive = timedelta(seconds=5)
     """How long a link has to be dialled, accepted and handshaken.
 
     One deadline for the whole opening, so a peer that accepts a connection and
@@ -151,14 +167,14 @@ class RemoteSettings(BaseSettings):
     keep this above the cluster size.
     """
 
-    heartbeat_interval: timedelta = timedelta(seconds=1)
+    heartbeat_interval: _Positive = timedelta(seconds=1)
     """How often an idle association writes a heartbeat.
 
     A link that carries traffic needs none of these; they exist so that silence
     can be told from a peer with nothing to say.
     """
 
-    unreachable_after: timedelta = timedelta(seconds=10)
+    unreachable_after: _Positive = timedelta(seconds=10)
     """How long a link may be silent before the peer is declared unreachable.
 
     Nothing arriving for this long, heartbeats included, means the peer is
@@ -176,7 +192,7 @@ class RemoteSettings(BaseSettings):
     The settings refuse the opposite.
     """
 
-    outbound_capacity: int = 10_000
+    outbound_capacity: Annotated[int, Field(ge=1)] = 10_000
     """Frames one association will hold for a peer that is not reading.
 
     Backpressure against a socket, and deliberately not backpressure from the
@@ -220,20 +236,20 @@ class ClusterSettings(BaseSettings):
     these, and they are fixed for the life of the member: a role is part of
     what the rest of the cluster agreed on when it accepted the node."""
 
-    gossip_interval: timedelta = timedelta(seconds=1)
+    gossip_interval: _Positive = timedelta(seconds=1)
     """How often this node sends its view to one other member.
 
     One peer per round, chosen at random, which is what keeps the traffic
     linear in the number of nodes rather than quadratic."""
 
-    join_retry_interval: timedelta = timedelta(seconds=1)
+    join_retry_interval: _Positive = timedelta(seconds=1)
     """How often an unjoined node asks the seeds to let it in again.
 
     Joining is at-most-once like every other send, so it is retried rather
     than acknowledged. The retries stop as soon as the node sees itself in the
     gossip it receives."""
 
-    seed_form_after: timedelta = timedelta(seconds=5)
+    seed_form_after: _NotNegative = timedelta(seconds=5)
     """How long the first seed waits before forming a cluster on its own.
 
     Only the first node in the seed list may do this, and only if it has heard
@@ -255,7 +271,7 @@ class ClusterSettings(BaseSettings):
     it, so during a partition a node watches every far-side member up to the
     next one it can reach."""
 
-    heartbeat_interval: timedelta = timedelta(seconds=1)
+    heartbeat_interval: _Positive = timedelta(seconds=1)
     """How often this node asks each member it watches whether it is answering.
 
     Separate from the link heartbeat in
@@ -263,7 +279,7 @@ class ClusterSettings(BaseSettings):
     connection warm and judges the connection, and this one judges a member,
     including one this node would otherwise never send anything to."""
 
-    unreachable_after: timedelta = timedelta(seconds=5)
+    unreachable_after: _Positive = timedelta(seconds=5)
     """How long a watched member may go without answering before it is called
     unreachable.
 
@@ -292,14 +308,14 @@ class ClusterSettings(BaseSettings):
     likely to be wrong, at the cost of noticing a real death later. Only
     consulted when `phi_accrual` is set."""
 
-    phi_acceptable_pause: timedelta = timedelta(seconds=3)
+    phi_acceptable_pause: _NotNegative = timedelta(seconds=3)
     """How much silence to tolerate on top of a member's learned rhythm.
 
     Rides out a scheduler or garbage-collection pause without relearning it as
     the normal interval. Set it to cover the longest hiccup that is not a
     failure. Only consulted when `phi_accrual` is set."""
 
-    down_after: timedelta = timedelta(seconds=7)
+    down_after: _NotNegative = timedelta(seconds=7)
     """How long an unreachable split must hold still before a strategy acts.
 
     Downing cannot be taken back, so it waits for the split to settle: the
@@ -311,7 +327,7 @@ class ClusterSettings(BaseSettings):
     it above the few gossip rounds a real partition takes to be seen the same
     way across a side."""
 
-    receptionist_sync_interval: timedelta = timedelta(seconds=5)
+    receptionist_sync_interval: _Positive = timedelta(seconds=5)
     """How often this node sends its receptionist registrations to every member.
 
     A node also sends them the moment they change, and to a member the moment
@@ -319,10 +335,10 @@ class ClusterSettings(BaseSettings):
     lost with a link can stay lost: a send is at-most-once, and the next full
     set repairs whatever the last one missed."""
 
-    join_timeout: timedelta = timedelta(seconds=30)
+    join_timeout: _Positive = timedelta(seconds=30)
     """How long `join_seed_nodes` waits to see this node reach `Up`."""
 
-    leave_timeout: timedelta = timedelta(seconds=30)
+    leave_timeout: _Positive = timedelta(seconds=30)
     """How long `leave` waits to see this node reach `Removed` everywhere."""
 
 
