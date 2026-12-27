@@ -7,7 +7,17 @@ cluster had removed.
 
 import asyncio
 
-from tapio import Behavior, Behaviors, DeadLetter, Message, Routers, register_message
+import pytest
+
+from tapio import (
+    Behavior,
+    Behaviors,
+    DeadLetter,
+    DeadLetterReason,
+    Message,
+    Routers,
+    register_message,
+)
 from tapio.actor import ActorRef
 from tapio.cluster import Member, MemberRemoved, MemberStatus
 from tapio.testkit import assert_no_leaked_tasks
@@ -154,6 +164,105 @@ async def test_a_group_router_keeps_a_member_whose_old_incarnation_is_removed():
             router.tell(Job())
 
             await eventually(lambda: counts[node.address] == before + 1)
+
+
+class Unregistered(Message):
+    """A message with no wire key, so it can only be sent on its own node."""
+
+
+@register_message()
+class Blob(Message):
+    """A message that can be made larger than a frame may be."""
+
+    data: str
+
+
+@pytest.mark.parametrize(
+    ("bad", "reason"),
+    [
+        pytest.param(Unregistered(), DeadLetterReason.NOT_ENCODABLE, id="no-wire-key"),
+        pytest.param(
+            Blob(data="x" * (5 * 1024 * 1024)),
+            DeadLetterReason.FRAME_TOO_LARGE,
+            id="too-large",
+        ),
+    ],
+)
+async def test_a_message_that_cannot_cross_a_link_does_not_stop_the_router(
+    bad: Message, reason: str
+):
+    accepted = Job | Unregistered | Blob
+    got: list[tuple[str, Message]] = []
+    letters: list[DeadLetter] = []
+
+    def taker(address: str) -> Behavior[Job | Unregistered | Blob]:
+        async def on_message(
+            message: Job | Unregistered | Blob,
+        ) -> Behavior[Job | Unregistered | Blob]:
+            got.append((address, message))
+            return Behaviors.same()
+
+        return Behaviors.receive_message(on_message, msg_type=accepted)
+
+    with assert_no_leaked_tasks():
+        async with cluster_of(2, settings=WORKERS) as nodes:
+            await joined(nodes)
+            here, there = nodes
+            for node in nodes:
+                ref = node.system.spawn(taker(node.address), name="worker")
+                node.system.refs.register_well_known(ref)
+            router = here.system.spawn(
+                Routers.group(accepted, role="worker", path="/user/worker"),
+                name="router",
+            )
+            async with asyncio.timeout(10):
+                while {address for address, _ in got} != {here.address, there.address}:
+                    router.tell(Job())
+                    await asyncio.sleep(0.02)
+            here.system.dead_letters.subscribe(letters.append)
+
+            # Round robin, so one of the two goes to the other node.
+            router.tell(bad)
+            router.tell(bad)
+            await eventually(lambda: len(letters) == 1, within=5.0)
+
+            assert letters[0].message is bad
+            assert letters[0].reason == reason
+            assert letters[0].detail
+            for n in range(1, 5):
+                router.tell(Job(n=n))
+            await eventually(
+                lambda: {m.n for _, m in got if isinstance(m, Job)} >= set(range(1, 5)),
+                within=5.0,
+            )
+            assert len(letters) == 1
+
+
+async def test_a_message_the_routee_does_not_accept_does_not_stop_the_router():
+    counts: dict[str, int] = {}
+    letters: list[DeadLetter] = []
+    with assert_no_leaked_tasks():
+        async with cluster_of(1, settings=WORKERS) as nodes:
+            await joined(nodes)
+            publish_workers(nodes, counts)
+            (node,) = nodes
+            router = node.system.spawn(
+                Routers.group(Job | Blob, role="worker", path="/user/worker"),
+                name="router",
+            )
+            async with asyncio.timeout(10):
+                while not counts:
+                    router.tell(Job())
+                    await asyncio.sleep(0.02)
+            node.system.dead_letters.subscribe(letters.append)
+
+            router.tell(Blob(data="not a job"))
+            await eventually(lambda: len(letters) == 1)
+            assert letters[0].reason == DeadLetterReason.WRONG_MESSAGE_TYPE
+
+            before = counts[node.address]
+            router.tell(Job())
+            await eventually(lambda: counts[node.address] > before)
 
 
 def stoppable(counts: dict[str, int], name: str) -> Behavior[Job]:
