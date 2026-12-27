@@ -452,6 +452,13 @@ dropped within a convergence. An empty group is not the end of the router, the
 way an empty pool is: members come and go, so instead of stopping it holds and
 dead-letters what it is handed until a routee appears.
 
+A message the chosen routee cannot be sent becomes a dead letter too, and the
+router carries on. That is the case for a type without `@register_message`, or
+a message over the frame limit, when the routee is on another node. The sender
+gets no error, because its own `tell` was to the router. A routee on the
+router's own node takes the same message, so a test on one node does not show
+the problem.
+
 The routee on each node is reached by its bare path, the way the cluster daemon
 itself is, so it has to be published as a well-known name there with
 `system.refs.register_well_known(ref)`. That is the one piece of setup a group

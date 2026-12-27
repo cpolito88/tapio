@@ -150,13 +150,19 @@ class DeadLetterReason:
     imported to find out what it might have meant."""
 
     WRONG_MESSAGE_TYPE = "wrong-message-type"
-    """A frame decoded into a message the recipient does not accept. The
-    sender's declaration and the recipient's real protocol are independently
-    deployed, so this is the check that can be trusted."""
+    """The recipient does not accept this type of message. For a frame from a
+    peer, the sender's declaration and the recipient's real protocol are
+    independently deployed, so this is the check that can be trusted. A group
+    router reports it too, for a routee that accepts less than the router."""
 
     MALFORMED_FRAME = "malformed-frame"
     """A frame was not readable: not JSON, not a version this system speaks, or
     a payload that failed validation."""
+
+    NOT_ENCODABLE = "not-encodable"
+    """A router picked an actor on another node for a message that cannot be
+    written to a frame, because its type is not registered or a field has no
+    JSON form. An ordinary sender gets this as a `MessageEncodingError`."""
 
     FRAME_TOO_LARGE = "frame-too-large"
     """A frame exceeded the configured size limit and was refused."""

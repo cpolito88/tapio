@@ -45,7 +45,12 @@ from tapio.cluster.events import (
     UnreachableMember,
 )
 from tapio.cluster.member import Member
-from tapio.errors import MailboxFullError
+from tapio.errors import (
+    FrameTooLargeError,
+    MailboxFullError,
+    MessageEncodingError,
+    MessageTypeError,
+)
 from tapio.logging import runtime_logger
 from tapio.message import Message
 from tapio.validation import MessageType, normalize_msg_type
@@ -238,6 +243,12 @@ class _GroupRouter:
         members come and go, and the next one to arrive is what the router is
         waiting for. A routee at capacity dead-letters too, the same recipient
         error a pool treats the same way.
+
+        So does a message the routee's ref refuses: one of a type the routee
+        does not accept, or one that cannot be written to a frame. Those errors
+        belong to whoever wrote the message, and that sender is out of reach,
+        since its own `tell` to this router has already returned. Raising here
+        would stop the router for everybody else.
         """
         routees: Sequence[ActorRef[Any]] = await self._routable(ctx)
         if not routees:
@@ -254,6 +265,11 @@ class _GroupRouter:
         except MailboxFullError:
             _log.warning("%s is full; the message could not be routed", routee.path)
             ctx.dead_letter(message, routee.path, DeadLetterReason.MAILBOX_FULL)
+        except (MessageTypeError, MessageEncodingError) as error:
+            _log.warning("could not route a message to %s: %s", routee.path, error)
+            ctx.dead_letter(
+                message, routee.path, _why_refused(error), detail=str(error)
+            )
 
     def __repr__(self) -> str:
         """Render the path, the role, and how many routees are in the pool."""
@@ -261,3 +277,12 @@ class _GroupRouter:
             f"group_router({self._path!r}, role={self._role!r}, "
             f"routees={len(self._routees)})"
         )
+
+
+def _why_refused(error: MessageTypeError | MessageEncodingError) -> str:
+    """Name the dead-letter reason for a message a routee's ref refused."""
+    if isinstance(error, MessageTypeError):
+        return DeadLetterReason.WRONG_MESSAGE_TYPE
+    if isinstance(error, FrameTooLargeError):
+        return DeadLetterReason.FRAME_TOO_LARGE
+    return DeadLetterReason.NOT_ENCODABLE
