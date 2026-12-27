@@ -92,6 +92,11 @@ the node giving up. A node that has left, or been downed, cannot join again as
 itself, and `join_seed_nodes` raises `ClusterError` for it. Restart the system
 to join as a new incarnation.
 
+A node that crashes and restarts at the same address replaces the incarnation
+that died. The seed that admits the new one downs the old one if it knows it.
+If two seeds each admitted one of them, the running node downs the other when
+it finds both in the gossip.
+
 ## Convergence, and the leader
 
 A view has **converged** when every member that is not `down` or `removed` is

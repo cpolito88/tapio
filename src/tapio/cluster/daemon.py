@@ -936,6 +936,7 @@ class ClusterDaemon:
             merged.seen_by(self._address) if self._is_member_of(merged) else merged
         )
         self._take_back_claims_never_made()
+        self._down_other_incarnations()
         if (
             self._state.version.compare(envelope.gossip.version) is Ordering.AFTER
             or self._state.seen - envelope.gossip.seen
@@ -984,6 +985,43 @@ class ClusterDaemon:
             state = state.observing(
                 self._address, observed, ReachabilityStatus.REACHABLE
             )
+        self._state = state.bumped_by(self._address)
+
+    def _down_other_incarnations(self) -> None:
+        """Down every other live incarnation of this node's own address.
+
+        [_admit][tapio.cluster.daemon.ClusterDaemon._admit] downs the
+        incarnation a joiner replaces, but only one that the admitting seed
+        knows. When one seed admits a node and another admits its replacement
+        before the two have gossiped, the merge holds both. Nothing else would
+        down the one that died: its address answers, so no failure detector
+        reports it.
+
+        This node is the one answering at the address, so it knows the other
+        incarnation is gone. The exception is a node that has been downed or
+        removed. It may still be running after its replacement joined, for
+        example on a host that was cut off. The other incarnation is then the
+        one in use, and downing it would end a healthy member.
+        """
+        me = self.self_member
+        if me is None or me.status in (MemberStatus.DOWN, MemberStatus.REMOVED):
+            return
+        others = [
+            member
+            for member in self._state.alive
+            if member.address == self._address and member.uid != me.uid
+        ]
+        if not others:
+            return
+        state = self._state
+        for other in others:
+            _log.info(
+                "%s is running as incarnation %d, so %d is down",
+                self._address,
+                me.uid,
+                other.uid,
+            )
+            state = state.with_member(other.with_status(MemberStatus.DOWN))
         self._state = state.bumped_by(self._address)
 
     def _start_leaving(self, address: str) -> None:
