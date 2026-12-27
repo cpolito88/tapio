@@ -430,6 +430,13 @@ shape of a thing that has to survive its host going away. If it owns state that
 has to outlive a node, that state belongs somewhere the next host can read it,
 not in the actor's memory.
 
+A singleton comes with no proxy to send through. To reach the instance from any
+node, have it register itself with the [receptionist](receptionist.md) when it
+starts, and subscribe to its key where you need it. When the instance moves, the
+listing follows it. A [group router](#group-routers) does not work for this. It
+sends to every member of the role in turn, and only one of them hosts the
+instance, so the rest of the messages become dead letters.
+
 ## Group routers
 
 A [pool router](supervision.md) owns its routees, spawning them as its own
