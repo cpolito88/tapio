@@ -174,3 +174,7 @@ the message, the intended recipient and a reason.
 Subscribing to that stream is what makes an absence observable. Without it,
 "the message was dropped" and "the code never ran" look identical from
 outside, which is why this is a stream rather than only a log line.
+
+An actor's `tell` can be the subscriber. Unsubscribe it when that actor stops:
+from then on each dead letter makes a second one, addressed to the stopped
+actor. The second one is counted and logged, but no subscriber is told of it.
