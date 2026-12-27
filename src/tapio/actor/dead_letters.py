@@ -121,8 +121,8 @@ class DeadLetterReason:
 
     ASK_SETTLED = "ask-settled"
     """A reply arrived for an ask that was already over. The ask had timed out,
-    been answered, or lost its target, so there was no longer a future for the
-    reply to resolve and nobody left awaiting one."""
+    been answered, been cancelled, or lost its target, so nobody was left to
+    read the reply."""
 
     STASH_DISCARDED = "stash-discarded"
     """A message was still stashed when its actor restarted or stopped. A
