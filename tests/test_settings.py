@@ -8,7 +8,7 @@ from pydantic import SecretStr, ValidationError
 
 from tapio import ActorSystem, Behavior, Behaviors, Message, register_message
 from tapio.remote.address import format_ref
-from tapio.settings import ClusterSettings
+from tapio.settings import ClusterSettings, RemoteSettings, TLSSettings
 from tapio.testkit import (
     IsolatedRemoteSettings,
     IsolatedTapioSettings,
@@ -151,3 +151,59 @@ def test_the_default_remote_timings_satisfy_each_other():
     settings = IsolatedRemoteSettings()
 
     assert settings.handshake_timeout < settings.unreachable_after
+
+
+@pytest.mark.parametrize("name", ["CERTFILE", "KEYFILE", "CAFILE", "CHECK_HOSTNAME"])
+def test_a_tls_variable_nothing_reads_is_refused(
+    monkeypatch: pytest.MonkeyPatch, name: str
+):
+    monkeypatch.setenv(f"TAPIO_REMOTE_TLS_{name}", "1")
+
+    with pytest.raises(ValueError, match=f"TAPIO_REMOTE_TLS_{name} would be ignored"):
+        RemoteSettings()
+
+
+def test_tls_settings_passed_by_the_caller_use_the_variables(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("TAPIO_REMOTE_TLS_CERTFILE", "node.pem")
+
+    settings = RemoteSettings(tls=TLSSettings())  # type: ignore[call-arg]
+
+    assert settings.tls is not None
+    assert settings.tls.certfile == "node.pem"
+
+
+def test_tls_settings_from_the_environment_use_the_variables(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("TAPIO_REMOTE_TLS", "{}")
+    monkeypatch.setenv("TAPIO_REMOTE_TLS_CERTFILE", "node.pem")
+
+    settings = RemoteSettings()
+
+    assert settings.tls is not None
+    assert settings.tls.certfile == "node.pem"
+
+
+def test_plaintext_can_be_asked_for_with_a_tls_variable_set(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("TAPIO_REMOTE_TLS_CERTFILE", "node.pem")
+
+    assert RemoteSettings(tls=None).tls is None
+
+
+def test_a_variable_that_is_not_a_tls_setting_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # Kubernetes sets this one for a service named "tapio-remote-tls".
+    monkeypatch.setenv("TAPIO_REMOTE_TLS_SERVICE_HOST", "10.0.0.1")
+
+    assert RemoteSettings().tls is None
+
+
+def test_isolated_settings_do_not_see_a_tls_variable(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TAPIO_REMOTE_TLS_CERTFILE", "node.pem")
+
+    assert IsolatedRemoteSettings().tls is None

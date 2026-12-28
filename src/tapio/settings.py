@@ -1,10 +1,15 @@
 """System-wide settings, read from the environment with a `TAPIO_` prefix."""
 
 from datetime import timedelta
-from typing import Annotated, Self
+from typing import Annotated, Any, Self
 
 from pydantic import AfterValidator, Field, SecretStr, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    EnvSettingsSource,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 from tapio.actor.mailbox import MailboxConfig, OverflowStrategy
 
@@ -99,6 +104,45 @@ class TLSSettings(BaseSettings):
     """
 
 
+class _UnusedTLSVariables(EnvSettingsSource):
+    """Refuse `TAPIO_REMOTE_TLS_*` variables that nothing is going to read.
+
+    A source and not a validator, because only a source knows whether the
+    environment is being read at all, and whether an earlier source set `tls`.
+    It adds no value of its own.
+    """
+
+    def __init__(self, *earlier: PydanticBaseSettingsSource) -> None:
+        """Look for the variables that `TLSSettings` would read.
+
+        Args:
+            earlier: The sources that could have set `tls`.
+        """
+        super().__init__(TLSSettings)
+        self._earlier = earlier
+
+    def __call__(self) -> dict[str, Any]:
+        """Check the variables against what the earlier sources set.
+
+        Returns:
+            An empty mapping, always.
+
+        Raises:
+            ValueError: If a TLS variable is set and `tls` is not.
+        """
+        found = super().__call__()
+        if found and not any("tls" in source() for source in self._earlier):
+            names = ", ".join(f"{self.env_prefix}{name}".upper() for name in found)
+            msg = (
+                f"{names} would be ignored, and the link would be plaintext: "
+                "RemoteSettings does not turn TLS on from these variables alone. "
+                "Pass tls=TLSSettings(), which reads them, or tls=None if "
+                "plaintext is what you want"
+            )
+            raise ValueError(msg)
+        return {}
+
+
 class RemoteSettings(BaseSettings):
     """Where this system listens, and how peers address it.
 
@@ -150,7 +194,14 @@ class RemoteSettings(BaseSettings):
     """
 
     tls: TLSSettings | None = None
-    """Certificates for the link, or `None` for plaintext."""
+    """Certificates for the link, or `None` for plaintext.
+
+    The `TAPIO_REMOTE_TLS_*` variables are read by
+    [TLSSettings][tapio.settings.TLSSettings], so pass `tls=TLSSettings()` to
+    use them. If one is set and `tls` is not given, building these settings
+    raises, because the variable asks for TLS and the link would be plaintext.
+    Pass `tls=None` to ask for plaintext anyway.
+    """
 
     handshake_timeout: _Positive = timedelta(seconds=5)
     """How long a link has to be dialled, accepted and handshaken.
@@ -203,6 +254,30 @@ class RemoteSettings(BaseSettings):
     receiving actor: nothing in a fire-and-forget wire protocol can offer the
     latter. What overflows here goes to dead letters with the peer named.
     """
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """Read the usual sources, then refuse TLS variables none of them used.
+
+        Args:
+            settings_cls: The settings class being built.
+            init_settings: The values the caller passed.
+            env_settings: Environment variables.
+            dotenv_settings: A dotenv file.
+            file_secret_settings: A secrets directory.
+
+        Returns:
+            The usual sources in their usual order, and the check last.
+        """
+        usual = (init_settings, env_settings, dotenv_settings, file_secret_settings)
+        return (*usual, _UnusedTLSVariables(*usual))
 
     @model_validator(mode="after")
     def _dial_within_the_silence_window(self) -> Self:
