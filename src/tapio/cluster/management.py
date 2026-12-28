@@ -314,6 +314,8 @@ class ClusterManagement:
         closed with no answer, since there is no secure channel to answer on.
         """
         secured = self._ssl is None
+        # `None` when there is nobody to answer, and the connection is closed.
+        status: tuple[int, str] | None
         try:
             async with asyncio.timeout(_REQUEST_TIMEOUT):
                 if self._ssl is not None:
@@ -349,12 +351,11 @@ class ClusterManagement:
 
     async def _answer(
         self, reader: asyncio.StreamReader
-    ) -> tuple[tuple[int, str] | None, bytes]:
+    ) -> tuple[tuple[int, str], bytes]:
         """Work out what one request asks for, and what to answer it.
 
         Returns:
-            The status to send and the JSON body, or a `None` status when the
-            request was too malformed to answer and the connection is dropped.
+            The status to send and the JSON body.
         """
         try:
             head = await reader.readuntil(b"\r\n\r\n")
@@ -447,16 +448,12 @@ class ClusterManagement:
                 f"{self._address} is no longer a member of the cluster, so it "
                 "cannot act on it. Ask another node"
             )
-        if address not in self._member_addresses():
+        if address not in self._members():
             return _HTTP_NOT_FOUND, _error(f"{address} is not a member here")
         self._daemon.tell(message)
         action = "leave" if path == "/leave" else "down"
         _log.info("an operator asked %s to %s", address, action)
         return _HTTP_ACCEPTED, _json({"accepted": action, "address": address})
-
-    def _member_addresses(self) -> frozenset[str]:
-        """The addresses this node currently holds a live member record for."""
-        return self._members()
 
     async def _close(self) -> None:
         """Stop listening, and let go of every connection still open.

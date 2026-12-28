@@ -114,15 +114,13 @@ class PeerIdentity:
     uid: int
     """The peer's incarnation uid. A new one means the old peer died."""
 
-    protocol: int
-    """The wire protocol it speaks, which equals this system's or it got no further."""
-
     version: str
     """The tapio version it runs, which may differ from this system's.
 
-    Kept for diagnostics. When two nodes disagree about something subtle, the
-    first useful question is which releases they are running, and the answer
-    should not require reading two deployment manifests.
+    Logged when a link comes up, and never compared. When two nodes disagree
+    about something subtle, the first useful question is which releases they
+    are running, and the answer should not require reading two deployment
+    manifests.
     """
 
 
@@ -269,9 +267,7 @@ async def accept(
     # what really happened was a refusal with a reason. It is also what keeps
     # this system's name, address, incarnation and release from reaching
     # anything that has not answered the challenge.
-    identity = _identify(
-        hello.system, hello.address, hello.uid, hello.protocol, hello.version
-    )
+    identity = _identify(hello.system, hello.address, hello.uid, hello.version)
     decline = decide(identity)
     if decline is not None:
         await link.write_link(
@@ -362,11 +358,8 @@ async def introduce(
         welcome.proof,
         who="the peer that was dialled",
     )
-    # From the welcome, since the hello no longer carries any of it. The
-    # protocol is the one the hello declared and this system already agreed to.
-    return _identify(
-        welcome.system, welcome.address, welcome.uid, hello.protocol, welcome.version
-    )
+    # From the welcome, since the hello no longer carries any of it.
+    return _identify(welcome.system, welcome.address, welcome.uid, welcome.version)
 
 
 def _transcript(
@@ -455,9 +448,7 @@ def _check_protocol(protocol: int, version: str | None) -> None:
     raise HandshakeError(msg)
 
 
-def _identify(
-    system: str, address: str, uid: int, protocol: int, version: str
-) -> PeerIdentity:
+def _identify(system: str, address: str, uid: int, version: str) -> PeerIdentity:
     """Turn what a peer said about itself into an identity, or refuse it.
 
     Raises:
@@ -483,7 +474,7 @@ def _identify(
             "names a different system"
         )
         raise HandshakeError(msg)
-    return PeerIdentity(address=parsed, uid=uid, protocol=protocol, version=version)
+    return PeerIdentity(address=parsed, uid=uid, version=version)
 
 
 def _read(model: type[F], body: dict[str, object], expected: str) -> F:

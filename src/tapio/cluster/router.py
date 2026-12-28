@@ -184,9 +184,9 @@ class _GroupRouter:
                 # Every incarnation is reported removed, so this can be about
                 # one that the member in the pool has already replaced.
                 if self._uids.get(message.member.address) == message.member.uid:
-                    self._drop(ctx, message.member)
+                    self._drop(message.member)
             case UnreachableMember():
-                self._drop(ctx, message.member)
+                self._drop(message.member)
             case _:
                 await self._forward(ctx, message)
         return Behaviors.same()
@@ -213,7 +213,7 @@ class _GroupRouter:
         self._uids[member.address] = member.uid
         _log.debug("group router routes to %s at %s", member.address, self._path)
 
-    def _drop(self, ctx: ActorContext[Any], member: Member) -> None:
+    def _drop(self, member: Member) -> None:
         """Take a member's routee out of the pool."""
         self._uids.pop(member.address, None)
         if self._routees.pop(member.address, None) is not None:

@@ -12,7 +12,7 @@ pure functions are.
 """
 
 from enum import StrEnum
-from typing import Self, final
+from typing import final
 
 from pydantic import Field, field_validator
 
@@ -78,11 +78,6 @@ class VectorClock(Message):
             msg = f"a vector clock counts changes, so it cannot go negative: {negative}"
             raise ValueError(msg)
         return {node: count for node, count in counters.items() if count}
-
-    @classmethod
-    def empty(cls) -> Self:
-        """Return the clock of a node that has said nothing yet."""
-        return cls()
 
     def increment(self, node: str) -> "VectorClock":
         """Return this clock with one node's counter moved on by one.
