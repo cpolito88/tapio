@@ -1100,7 +1100,13 @@ class Association:
             msg = f"dialled {self._peer} and {identity.address} answered"
             raise HandshakeError(msg)
         self._uid = identity.uid
-        _log.debug("dialled %s, incarnation %d", identity.address, identity.uid)
+        # The version is whatever the peer sent, so it is escaped and cut.
+        _log.debug(
+            "dialled %s, incarnation %d, which runs tapio %.60r",
+            identity.address,
+            identity.uid,
+            identity.version,
+        )
         return self._host.wrap(link)
 
     async def _open(self, link: Link) -> None:

@@ -356,6 +356,13 @@ class RemoteEndpoint:
             # closes nothing the association is already using.
             handle.release()
             self._held.discard(handle)
+            # The version is whatever the peer sent, so it is escaped and cut.
+            _log.debug(
+                "%s dialled, incarnation %d, which runs tapio %.60r",
+                identity.address,
+                identity.uid,
+                identity.version,
+            )
             self._adopt(identity.address, identity.uid, self.wrap(link))
         except ActorSystemTerminating:
             # The endpoint began stopping in the window between the _closed

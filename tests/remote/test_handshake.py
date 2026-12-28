@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -24,6 +25,7 @@ from tests.remote.peers import (
     dial_raw,
     relay,
     remoting,
+    uri,
 )
 
 EVIL = Address(system="evil", host="10.6.6.6", port=6666)
@@ -534,3 +536,33 @@ async def test_a_client_hello_that_fails_its_own_model_is_refused():
                 await link.close()
         finally:
             await system.terminate()
+
+
+async def test_both_ends_log_the_release_the_other_runs(
+    alpha: ActorSystem, beta: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    ticker = beta.spawn(counting([]), "ticker")
+    remote = await alpha.resolve(uri(beta, ticker), expect=Tick)
+
+    with caplog.at_level(logging.DEBUG, logger="tapio.remote"):
+        remote.tell(Tick(n=1))
+        await eventually(lambda: caplog.text.count("which runs tapio") == 2)
+
+    runs = f"which runs tapio {__version__!r}"
+    lines = [r.getMessage() for r in caplog.records if runs in r.getMessage()]
+    assert sorted(line.split(",")[0] for line in lines) == sorted(
+        [f"dialled {beta.address}", f"{alpha.address} dialled"]
+    )
+
+
+async def test_a_release_that_is_not_one_cannot_forge_a_log_line(
+    beta: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.DEBUG, logger="tapio.remote"):
+        link = await dial(beta, version="1.0\nWARNING forged " + "x" * 1000)
+        await eventually(lambda: "which runs tapio" in caplog.text)
+        await link.close()
+
+    (line,) = [r.getMessage() for r in caplog.records if "which runs" in r.getMessage()]
+    assert "\n" not in line
+    assert len(line) < 250
