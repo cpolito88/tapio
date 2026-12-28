@@ -284,6 +284,44 @@ async def test_a_provider_of_two_keys_stays_watched_until_both_let_it_go(
     assert await find(system, other) == {quotes}
 
 
+async def test_a_provider_that_is_also_a_subscriber_stays_watched(
+    system: ActorSystem,
+):
+    both = system.spawn(_listener([]), "both")
+    listeners = ServiceKey("listeners", Listing)
+    system.receptionist.tell(Receptionist.subscribe(PRICING, both))
+    await register(system, listeners, both)
+
+    await system.receptionist.ask(
+        lambda reply_to: Receptionist.deregister(listeners, both, reply_to),
+        expect=Deregistered,
+    )
+
+    assert cell_of(both).watchers != ()
+
+
+async def test_an_actor_stays_watched_while_one_of_its_adapters_is_registered(
+    system: ActorSystem,
+):
+    made: list[AdapterRef[Any]] = []
+
+    def build(ctx: ActorContext[Quote]) -> Behavior[Quote]:
+        made.append(_adapter(ctx, lambda listing: Quote(), Listing))
+        made.append(_adapter(ctx, lambda refund: Quote(), Refund))
+        return provider()
+
+    owner = system.spawn(Behaviors.setup(build), "owner")
+    await eventually(lambda: len(made) == 2)
+    listings, refunds = made
+    await register(system, ServiceKey("listings", Listing), listings)
+    await register(system, ServiceKey("refunds", Refund), refunds)
+
+    listings.release()
+
+    assert await find(system, ServiceKey("refunds", Refund)) == {refunds}
+    assert cell_of(owner).watchers != ()
+
+
 async def test_a_subscriber_that_stops_is_forgotten(system: ActorSystem):
     letters: list[DeadLetter] = []
     system.dead_letters.subscribe(letters.append)
@@ -573,6 +611,19 @@ async def test_a_peer_that_restarts_loses_what_its_previous_incarnation_held():
             _raw(one).tell(PeerJoined(address=address, uid=two.uid + 1))
 
             assert await find(one, PRICING) == frozenset()
+
+
+async def test_a_late_leave_of_an_old_incarnation_keeps_the_new_one():
+    with assert_no_leaked_tasks():
+        async with _remoting("one") as one, _remoting("two") as two:
+            quotes = two.spawn(provider(), "quotes")
+            address = str(two.address)
+            _raw(one).tell(PeerJoined(address=address, uid=two.uid))
+            _raw(one).tell(_entries(two, version=1, refs=(quotes,)))
+
+            _raw(one).tell(PeerLeft(address=address, uid=two.uid - 1))
+
+            assert await find(one, PRICING) == {quotes}
 
 
 async def test_two_receptionists_that_know_each_other_sync_both_ways():

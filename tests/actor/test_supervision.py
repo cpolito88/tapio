@@ -53,6 +53,15 @@ MAX_BACKOFF = timedelta(seconds=10)
 """That test's ceiling, which is where a shared restart count would head."""
 
 
+def stoppable() -> Behavior[Job]:
+    """An actor that stops at its first message."""
+
+    async def on_message(message: Job) -> Behavior[Job]:
+        return Behaviors.stopped()
+
+    return Behaviors.receive_message(on_message)
+
+
 class _RefOn(ActorRef[Any]):
     """A ref to a path on a chosen node, with nothing behind it."""
 
@@ -471,6 +480,46 @@ async def test_a_stop_during_backoff_is_not_waited_out(manual_time: ManualTime):
     # `PreRestart` was the failed incarnation's last signal. A `PostStop` after
     # it would release the same resources a second time.
     assert seen == ["setup", "PreRestart"]
+
+
+async def test_a_death_during_backoff_reaches_the_next_incarnation(
+    manual_time: ManualTime, system: ActorSystem
+):
+    window = timedelta(seconds=10)
+    strategy = SupervisorStrategy.restart(
+        backoff=Backoff(min_backoff=window, max_backoff=window, random_factor=0.0)
+    )
+    watched = system.spawn(stoppable(), "watched")
+    seen: list[str] = []
+
+    def build(ctx: ActorContext[Job]) -> Behavior[Job]:
+        if not seen:
+            # Only once. A watch made again after the death would be told
+            # about it anyway, and hide a signal lost during the backoff.
+            ctx.watch(watched)
+        seen.append("setup")
+
+        async def on_message(message: Job) -> Behavior[Job]:
+            raise BoomError("restart")
+
+        async def on_signal(ctx: ActorContext[Job], signal: Signal) -> Behavior[Job]:
+            seen.append(type(signal).__name__)
+            return Behaviors.same()
+
+        return Behaviors.receive_message(on_message, on_signal=on_signal)
+
+    actor = system.spawn(
+        Behaviors.supervise(Behaviors.setup(build)).on_failure(strategy), "worker"
+    )
+    actor.tell(Job())
+    await eventually(lambda: seen == ["setup", "PreRestart"])
+
+    watched.tell(Job())
+    await eventually(lambda: system.refs.lookup(watched.path) is None)
+    assert seen == ["setup", "PreRestart"]
+
+    await manual_time.advance(window)
+    assert seen == ["setup", "PreRestart", "setup", "Terminated"]
 
 
 async def test_only_the_declared_exceptions_are_governed(system: ActorSystem):

@@ -111,6 +111,29 @@ async def test_blocked_senders_wake_one_per_slot_in_arrival_order():
     assert arrived == [1, 2, 3]
 
 
+async def test_a_woken_sender_that_loses_its_slot_keeps_its_place():
+    mailbox = bounded(1, OverflowStrategy.FAIL)
+    mailbox.put(Ping(n=0))
+    first, second = (
+        asyncio.create_task(mailbox.offer(Ping(n=1))),
+        asyncio.create_task(mailbox.offer(Ping(n=2))),
+    )
+    await asyncio.sleep(0)
+
+    # The slot is granted to `first`, and a `tell` takes it before `first`
+    # runs.
+    await mailbox.get()
+    mailbox.put(Ping(n=9))
+    await asyncio.sleep(0)
+    assert mailbox.waiting_senders == 2
+
+    async with asyncio.timeout(1):
+        taken = [await mailbox.get() for _ in range(3)]
+        await asyncio.gather(first, second)
+
+    assert taken == [Ping(n=9), Ping(n=1), Ping(n=2)]
+
+
 async def test_a_cancelled_offer_leaves_no_future_behind():
     mailbox = bounded(1, OverflowStrategy.FAIL)
     mailbox.put(Ping(n=1))

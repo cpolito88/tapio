@@ -16,7 +16,8 @@ from tapio import (
     Behaviors,
     TapioSettings,
 )
-from tapio.actor import ActorContext, SupervisorStrategy
+from tapio.actor import ActorContext, PostStop, Signal, SupervisorStrategy
+from tapio.actor.shutdown import CANCEL_GRACE
 from tapio.testkit import IsolatedTapioSettings, ManualTime, assert_no_leaked_tasks
 from tests.failures import BoomError, eventually, well_inside
 from tests.messages import Increment
@@ -303,6 +304,74 @@ async def test_a_cancelled_handlers_slow_cleanup_does_not_hold_terminate(
         await eventually(cleaned_up.is_set)
 
     assert "abandoned" in caplog.text
+
+
+async def test_a_chain_of_slow_cleanups_shares_one_grace(manual_time: ManualTime):
+    shutdown_timeout = timedelta(seconds=10)
+    grace = timedelta(seconds=CANCEL_GRACE)
+    release = asyncio.Event()
+    entered: list[int] = []
+
+    def wedged(remaining: int) -> Behavior[Increment]:
+        def build(ctx: ActorContext[Increment]) -> Behavior[Increment]:
+            if remaining:
+                ctx.spawn(wedged(remaining - 1), name="child")
+
+            async def on_message(message: Increment) -> Behavior[Increment]:
+                entered.append(remaining)
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await release.wait()
+                return Behaviors.same()
+
+            ctx.self_ref.tell(Increment())
+            return Behaviors.receive_message(on_message)
+
+        return Behaviors.setup(build)
+
+    with assert_no_leaked_tasks():
+        system = ActorSystem(
+            "chain", IsolatedTapioSettings(shutdown_timeout=shutdown_timeout)
+        )
+        system.spawn(wedged(2), name="chain")
+        await eventually(lambda: len(entered) == 3)
+
+        terminating = asyncio.create_task(system.terminate())
+        await manual_time.advance(shutdown_timeout + grace)
+        in_time = terminating.done()
+
+        # Before the assertion, so that a failure leaves no task behind.
+        release.set()
+        await manual_time.advance(grace * 3)
+        await terminating
+
+    assert in_time
+
+
+async def test_an_actor_can_still_reach_a_system_actor_while_it_stops(
+    system: ActorSystem,
+):
+    received: list[int] = []
+    facility = system.spawn_system_actor(
+        counting(received, 1, asyncio.Event()), "facility"
+    )
+
+    async def on_message(message: Increment) -> Behavior[Increment]:
+        return Behaviors.same()
+
+    async def on_signal(
+        ctx: ActorContext[Increment], signal: Signal
+    ) -> Behavior[Increment]:
+        if isinstance(signal, PostStop):
+            facility.tell(Increment(by=7))
+        return Behaviors.same()
+
+    system.spawn(Behaviors.receive_message(on_message, on_signal=on_signal), "worker")
+
+    await system.terminate()
+
+    assert received == [7]
 
 
 async def test_terminate_is_idempotent_and_reported():

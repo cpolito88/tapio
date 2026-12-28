@@ -202,6 +202,28 @@ def test_a_summary_lands_once_the_interval_has_passed(caplog):
     assert "in total" in caplog.records[0].message
 
 
+def test_each_summary_counts_only_the_letters_since_the_last(caplog):
+    sink, clock = office(log_first=1, interval=10.0)
+
+    def publish(count: int) -> None:
+        for n in range(count):
+            sink.publish(Ping(n=n), a_path(), DeadLetterReason.RECIPIENT_TERMINATED)
+
+    # The first letter is logged in full, and is not part of a summary.
+    publish(5)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        clock.now = 11.0
+        publish(3)
+        clock.now = 22.0
+        publish(1)
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "dead letters: 5 more in the last 11s, 6 in total",
+        "dead letters: 3 more in the last 11s, 9 in total",
+    ]
+
+
 # The delivery paths that produce them
 
 
