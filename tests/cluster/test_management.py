@@ -127,6 +127,44 @@ async def test_leave_walks_the_member_out():
             )
 
 
+@pytest.mark.parametrize("path", ["/down", "/leave"])
+async def test_a_node_that_was_removed_refuses_to_move_a_member(path: str):
+    with assert_no_leaked_tasks():
+        async with cluster_of(2, management=MANAGED) as nodes:
+            await _joined(nodes)
+            stays, left = nodes
+            await left.cluster.leave()
+
+            # Itself as well, which it no longer lists.
+            for address in (stays.address, left.address):
+                code, payload = await management_request(
+                    management_port(left), "POST", path, body={"address": address}
+                )
+
+                assert code == 409
+                assert "no longer a member" in payload["error"]
+
+            code, _ = await management_request(management_port(left), "GET", "/status")
+            assert code == 200
+
+
+async def test_a_downed_node_that_is_not_removed_still_takes_a_request():
+    # Its daemon still runs, and what it decides still reaches the others. A
+    # node alone stays down, since nobody is left to remove it.
+    with assert_no_leaked_tasks():
+        async with cluster_of(1, management=MANAGED) as nodes:
+            await _joined(nodes)
+            node = nodes[0]
+            port = management_port(node)
+            body: dict[str, object] = {"address": node.address}
+            await management_request(port, "POST", "/down", body=body)
+            await eventually(lambda: node.status_of(node.address) == "down")
+
+            code, _ = await management_request(port, "POST", "/down", body=body)
+
+            assert code == 202
+
+
 async def test_a_token_is_required_when_one_is_configured():
     with assert_no_leaked_tasks():
         async with cluster_of(1, management=GUARDED) as nodes:

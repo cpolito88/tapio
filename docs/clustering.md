@@ -529,6 +529,19 @@ the node has been asked, not once the member has gone: the decision travels as
 gossip like every other one, so the node replies `202 Accepted` and the next
 `status` shows it taking effect.
 
+A node that has been removed from the cluster can keep running, and its port
+with it. It cannot act on the cluster any more, so it answers a `leave` or a
+`down` with `409 Conflict`: ask another node. Its `status` still answers, with
+the view it had when it was removed.
+
+A script can rely on the exit code of the command:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the node did what was asked |
+| 1 | the node refused, and the error says why |
+| 2 | no node answered: a wrong option, a port nobody listens on, or a server that is not a tapio management port |
+
 Downing over this port is the operator's version of the move a
 [downing strategy][tapio.cluster.downing.DownStrategy] makes on its own. It is
 for a member no strategy will reach: one that is unreachable to everyone, so no

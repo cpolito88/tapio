@@ -225,6 +225,7 @@ class Cluster:
                 listener=self._management_listener,
                 snapshot=self._snapshot,
                 members=self._live_member_addresses,
+                removed=self._was_removed,
                 daemon=self._ref,
                 dispatcher=system.dispatcher,
                 token=management.token,
@@ -446,6 +447,15 @@ class Cluster:
         return frozenset(
             member.address for member in self._live_members(self._daemon.state)
         )
+
+    def _was_removed(self) -> bool:
+        """Whether this node has been removed from the cluster.
+
+        A downed node that is not removed yet does not count: its daemon still
+        runs, and what it is asked still travels as gossip.
+        """
+        me = self.self_member
+        return me is not None and me.status is MemberStatus.REMOVED
 
     def subscribe(self, subscriber: ActorRef[Any], *events: type[ClusterEvent]) -> None:
         """Have cluster events delivered to an actor's mailbox.

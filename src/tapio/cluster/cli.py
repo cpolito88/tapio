@@ -23,6 +23,10 @@ every gossip-based answer carries.
 A leave or a down is answered the moment the node has been asked, not once the
 member has gone: the decision travels as gossip, so the command prints that the
 node accepted it and the next `status` shows it taking effect.
+
+The exit code is `0` when the node did what was asked, `1` when the node
+refused, and `2` when no node answered: a wrong option, a port nobody listens
+on, or a server that is not a tapio management port.
 """
 
 import http.client
@@ -30,7 +34,7 @@ import json
 import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 try:
     import typer
@@ -82,7 +86,7 @@ def _configure(
         str, typer.Option(help="The management host to reach.")
     ] = _DEFAULT_HOST,
     port: Annotated[
-        int, typer.Option(help="The management port to reach.")
+        int, typer.Option(min=1, max=65535, help="The management port to reach.")
     ] = _DEFAULT_PORT,
     token: Annotated[
         str | None,
@@ -135,9 +139,7 @@ def _configure(
 def status(ctx: typer.Context) -> None:
     """Show the members, the leader, and reachability."""
     target: _Target = ctx.obj
-    code, payload = _request(target, "GET", "/status")
-    if code != 200:
-        _fail(payload)
+    payload = _request(target, "GET", "/status", expected=(200, "members"))
     if target.as_json:
         typer.echo(json.dumps(payload, indent=2))
     else:
@@ -164,9 +166,13 @@ def down(
 
 def _move(target: _Target, action: str, address: str) -> None:
     """Ask the node to let a member leave or to down one, and report the answer."""
-    code, payload = _request(target, "POST", f"/{action}", {"address": address})
-    if code != 202:
-        _fail(payload)
+    payload = _request(
+        target,
+        "POST",
+        f"/{action}",
+        {"address": address},
+        expected=(202, "accepted"),
+    )
     if target.as_json:
         typer.echo(json.dumps(payload, indent=2))
     else:
@@ -178,52 +184,99 @@ def _request(
     method: str,
     path: str,
     body: Mapping[str, Any] | None = None,
-) -> tuple[int, dict[str, Any]]:
-    """Make one request to the management port, or exit if it cannot be reached.
+    *,
+    expected: tuple[int, str],
+) -> dict[str, Any]:
+    """Make one request to the management port, or exit if it was not done.
 
-    A node that cannot be reached at all is a different failure from one that
-    answered with an error, so it exits `2` here rather than returning a status
-    a caller would have to tell apart from a real answer.
+    A node that refused is a different failure from no node answering at all,
+    and a script has to be able to tell them apart. So a refusal exits `1` and
+    everything else exits `2`.
 
     Args:
         target: Which node to reach, and how.
         method: The HTTP method.
         path: The path to request.
         body: The JSON body to send, or `None` for a request with no body.
+        expected: The status code of a success, and a field its answer always
+            has. The field is what tells a node from another web server that
+            answers with the same code.
 
     Returns:
-        The status code and the parsed JSON answer. An answer that is not JSON
-        becomes an empty mapping, so a caller only has to reason about the code.
+        The parsed JSON answer.
 
     Raises:
-        typer.Exit: With code `2`, if the node could not be reached.
+        typer.Exit: With code `1` if the node refused, and with code `2` if no
+            node could be asked.
     """
-    connection: http.client.HTTPConnection
-    if target.use_tls:
-        connection = http.client.HTTPSConnection(
-            target.host, target.port, timeout=10, context=_ssl_context(target)
-        )
-    else:
-        connection = http.client.HTTPConnection(target.host, target.port, timeout=10)
+    where = f"{target.host}:{target.port}"
     headers = {"Content-Type": "application/json"}
-    if target.token:
-        headers["Authorization"] = f"Bearer {target.token}"
     encoded = json.dumps(body).encode("utf-8") if body is not None else None
+    context = _ssl_context(target) if target.use_tls else None
+    connection: http.client.HTTPConnection | None = None
     try:
-        connection.request(method, path, body=encoded, headers=headers)
+        # The constructors are in here because they check the host.
+        if context is not None:
+            connection = http.client.HTTPSConnection(
+                target.host, target.port, timeout=10, context=context
+            )
+        else:
+            connection = http.client.HTTPConnection(
+                target.host, target.port, timeout=10
+            )
+        connection.request(
+            method, path, body=encoded, headers=headers | _authorization(target)
+        )
         response = connection.getresponse()
         raw = response.read()
         code = response.status
-    except (OSError, http.client.HTTPException) as error:
-        typer.echo(f"could not reach {target.host}:{target.port}: {error}", err=True)
-        raise typer.Exit(2) from error
+    except (OSError, ValueError, http.client.HTTPException) as error:
+        # `ValueError` covers a host that is not a possible name.
+        _give_up(f"could not reach {where}: {error}")
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
     try:
-        parsed = json.loads(raw) if raw else {}
+        answer = json.loads(raw)
     except ValueError:
-        parsed = {}
-    return code, parsed if isinstance(parsed, dict) else {}
+        answer = None
+    success, field = expected
+    if isinstance(answer, dict):
+        if code == success and field in answer:
+            return answer
+        if code != success and "error" in answer:
+            typer.echo(f"error: {answer['error']}", err=True)
+            raise typer.Exit(1)
+    _give_up(
+        f"{where} answered with HTTP {code}, but not as a tapio management port does"
+    )
+
+
+def _authorization(target: _Target) -> dict[str, bytes]:
+    """Build the header that presents the token, if there is one.
+
+    Encoded as UTF-8, which is what the node compares it with. The HTTP client
+    would encode a string as latin-1, so a token such as `caffè` would never
+    match.
+
+    Args:
+        target: The connection details, for the token.
+
+    Returns:
+        The header, or nothing when there is no token.
+    """
+    if not target.token:
+        return {}
+    if any(ord(character) < 32 or ord(character) == 127 for character in target.token):
+        # Refused here and not by the HTTP client, whose error quotes the
+        # whole header and would print the token.
+        _give_up(
+            "the token holds a line break or another control character, "
+            "which a header cannot carry"
+        )
+    # `surrogateescape` gives back the bytes of an argument that was not UTF-8.
+    token = target.token.encode("utf-8", "surrogateescape")
+    return {"Authorization": b"Bearer " + token}
 
 
 def _ssl_context(target: _Target) -> ssl.SSLContext:
@@ -239,29 +292,42 @@ def _ssl_context(target: _Target) -> ssl.SSLContext:
     Returns:
         A client context. Hostname checking is left on, so a certificate that
         does not name the host reached is refused rather than trusted.
+
+    Raises:
+        typer.Exit: With code `2`, if a file cannot be loaded.
     """
-    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=target.cafile)
+    try:
+        context = ssl.create_default_context(
+            ssl.Purpose.SERVER_AUTH, cafile=target.cafile
+        )
+    except (OSError, ValueError) as error:
+        # The error does not name the file, so the message has to.
+        _give_up(f"could not load the CA file {target.cafile}: {error}")
     # Pinned rather than left to the Python build's default, which on some
     # builds is whatever OpenSSL still supports. The node pins the same floor.
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     if target.client_cert is not None:
-        context.load_cert_chain(target.client_cert, target.client_key)
+        try:
+            context.load_cert_chain(target.client_cert, target.client_key)
+        except (OSError, ValueError) as error:
+            files = target.client_cert
+            if target.client_key is not None:
+                files += f" with the key {target.client_key}"
+            _give_up(f"could not load the client certificate {files}: {error}")
     return context
 
 
-def _fail(payload: Mapping[str, Any]) -> None:
-    """Print the error a node sent back, and exit non-zero.
+def _give_up(reason: str) -> NoReturn:
+    """Say in one line why no node was asked, and exit.
 
     Args:
-        payload: The node's JSON answer.
+        reason: What went wrong.
 
     Raises:
-        typer.Exit: With code `1`, always: this is called only for an answer
-            that was not the success the command wanted.
+        typer.Exit: With code `2`, always.
     """
-    detail = payload.get("error", "the node refused the request")
-    typer.echo(f"error: {detail}", err=True)
-    raise typer.Exit(1)
+    typer.echo(reason, err=True)
+    raise typer.Exit(2)
 
 
 def _print_status(payload: Mapping[str, Any]) -> None:

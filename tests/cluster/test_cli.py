@@ -7,8 +7,14 @@ command line actually moves the member.
 """
 
 import asyncio
+import json
 import ssl
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import pytest
 from typer.testing import CliRunner, Result
 
 from tapio.cluster.cli import _print_status, _ssl_context, _Target, app
@@ -167,3 +173,106 @@ def test_the_command_requires_tls_1_2_whatever_the_python_build(
     )
 
     assert _ssl_context(target).minimum_version is ssl.TLSVersion.TLSv1_2
+
+
+@pytest.mark.parametrize(
+    ("args", "said"),
+    [
+        (["--cafile", "/nope/ca.pem"], "/nope/ca.pem"),
+        (["--client-cert", "/nope/c.pem"], "/nope/c.pem"),
+        (["--client-cert", "/nope/c.pem", "--client-key", "/nope/k"], "/nope/k"),
+        (["--host", "bad..host"], "could not reach bad..host"),
+        (["--host", "bad host"], "could not reach bad host"),
+        (["--token", "abc\n"], "the token holds a line break"),
+    ],
+)
+def test_a_wrong_option_is_one_line_and_exits_two(args: list[str], said: str):
+    result = runner.invoke(app, [*args, "status"])
+
+    assert result.exit_code == 2
+    assert said in result.stderr
+    assert len(result.stderr.splitlines()) == 1
+
+
+def test_a_token_that_cannot_be_sent_is_not_printed():
+    result = runner.invoke(app, ["--token", "s3cret\n", "status"])
+
+    assert "s3cret" not in result.output
+
+
+def test_a_port_out_of_range_is_refused():
+    # Some platforms wrap it around and would dial another port.
+    result = runner.invoke(app, ["--port", "99999", "status"])
+
+    assert result.exit_code == 2
+    assert "could not reach" not in result.stderr
+
+
+@contextmanager
+def _web_server(code: int, body: bytes) -> Iterator[str]:
+    """A server that is not a tapio node, and gives every request one answer."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(body)
+
+        do_POST = do_GET  # noqa: N815 - the name http.server looks up
+
+        def log_message(self, *args: object) -> None:
+            """Say nothing."""
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield str(server.server_port)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.mark.parametrize("command", [["status"], ["down", "tapio://a@127.0.0.1:1"]])
+@pytest.mark.parametrize(
+    ("code", "body"),
+    [
+        (200, b"<html>grafana</html>"),
+        (200, b"{}"),
+        (200, b"[]"),
+        (200, b""),
+        (202, b"{}"),
+        (404, b"<html>not here</html>"),
+        (502, b""),
+    ],
+)
+def test_a_server_that_is_not_a_node_exits_two(
+    command: list[str], code: int, body: bytes
+):
+    with _web_server(code, body) as port:
+        result = runner.invoke(app, ["--port", port, *command])
+
+    assert result.exit_code == 2
+    assert f"answered with HTTP {code}" in result.stderr
+    assert result.stdout == ""
+
+
+async def test_a_token_that_is_not_ascii_is_accepted():
+    token = "caffè€"
+    management = IsolatedManagementSettings(
+        bind_port=0,
+        token=token,  # type: ignore[arg-type]
+    )
+    with assert_no_leaked_tasks():
+        async with cluster_of(1, management=management) as nodes:
+            await _joined(nodes)
+            port = _port(nodes[0])
+
+            right = await _run("--port", port, "--token", token, "--json", "status")
+            wrong = await _run("--port", port, "--token", "caffe", "status")
+
+            assert right.exit_code == 0
+            assert json.loads(right.stdout)["address"] == nodes[0].address
+            assert wrong.exit_code == 1
+            assert "bearer token" in wrong.stderr
