@@ -214,11 +214,15 @@ class PhiAccrualDetector:
         the same instant say nothing about the peer's rhythm, and a clock that
         went backwards must not poison the estimate.
 
+        An interval that outlasted the threshold is not learned either. It is
+        an outage and not the peer's rhythm. Learned, a single long one would
+        make every later silence look normal until it left the window.
+
         Args:
             at: When, on the system loop's monotonic clock.
         """
         interval = at - self._last
-        if interval > 0.0:
+        if interval > 0.0 and self.is_available(at):
             self._record(interval)
         self._last = at
 

@@ -121,6 +121,45 @@ def test_phi_accrual_ignores_an_interval_that_did_not_advance():
     assert detector.is_available(9.5)
 
 
+def _noticed_after(detector: PhiAccrualDetector, last: float) -> float:
+    """How long a silence that starts at `last` takes to be noticed."""
+    return next(
+        tenths / 10
+        for tenths in range(10_000)
+        if not detector.is_available(last + tenths / 10)
+    )
+
+
+@pytest.mark.parametrize("outage", [4.5, 60.0, 600.0])
+def test_phi_accrual_does_not_learn_an_outage_as_the_rhythm(outage: float):
+    steady, healed = _phi_detector(pause=3.0), _phi_detector(pause=3.0)
+    now = 0.0
+    for _ in range(50):
+        now += 1.0
+        steady.heartbeat(now)
+        healed.heartbeat(now)
+
+    healed.heartbeat(now + outage)
+
+    assert healed.is_available(now + outage)
+    assert _noticed_after(healed, now + outage) == _noticed_after(steady, now)
+
+
+def test_phi_accrual_learns_a_rhythm_that_slows_within_the_pause():
+    detector = _phi_detector(pause=3.0)
+    now = 0.0
+    for _ in range(50):
+        now += 1.0
+        detector.heartbeat(now)
+    before = _noticed_after(detector, now)
+
+    for _ in range(200):
+        now += 3.0
+        detector.heartbeat(now)
+
+    assert _noticed_after(detector, now) > before + 1.5
+
+
 async def test_one_node_decides_alone_and_says_so(alpha):
     decision = await DownAlone().decide(alpha.address)
 
