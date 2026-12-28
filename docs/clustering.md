@@ -300,6 +300,12 @@ means the same confidence whether the link is fast and steady or slow and
 jittery. It reads the same interface, so nothing else about the monitor
 changes, and `phi_threshold` and `phi_acceptable_pause` tune it.
 
+The detector does not learn from an outage. A silence long enough to call the
+member unreachable is left out of its timings, so the next failure is noticed
+as fast as the first. The other side of this is that a member that becomes
+slower for good, by more than the detector tolerates, stays suspect. Raise
+`phi_acceptable_pause` if that slowness is acceptable.
+
 ### One rule this contradicts
 
 Remoting says [recovery from a quarantine is never

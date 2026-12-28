@@ -317,7 +317,10 @@ class ClusterSettings(BaseSettings):
 
     Rides out a scheduler or garbage-collection pause without relearning it as
     the normal interval. Set it to cover the longest hiccup that is not a
-    failure. Only consulted when `phi_accrual` is set."""
+    failure. A silence long enough to call the member unreachable is never
+    learned, so with a pause that is too short, a member that has become slower
+    for good is suspected at every answer. Only consulted when `phi_accrual` is
+    set."""
 
     down_after: _NotNegative = timedelta(seconds=7)
     """How long an unreachable split must hold still before a strategy acts.
