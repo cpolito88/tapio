@@ -181,6 +181,8 @@ def test_the_command_requires_tls_1_2_whatever_the_python_build(
         (["--cafile", "/nope/ca.pem"], "/nope/ca.pem"),
         (["--client-cert", "/nope/c.pem"], "/nope/c.pem"),
         (["--client-cert", "/nope/c.pem", "--client-key", "/nope/k"], "/nope/k"),
+        (["--client-key", "/nope/k"], "--client-key needs --client-cert"),
+        (["--tls", "--client-key", "/nope/k"], "--client-key needs --client-cert"),
         (["--host", "bad..host"], "could not reach bad..host"),
         (["--host", "bad host"], "could not reach bad host"),
         (["--token", "abc\n"], "the token holds a line break"),
@@ -198,6 +200,11 @@ def test_a_token_that_cannot_be_sent_is_not_printed():
     result = runner.invoke(app, ["--token", "s3cret\n", "status"])
 
     assert "s3cret" not in result.output
+
+
+def test_an_unexpected_error_does_not_print_local_variables():
+    # Set here and not left to typer, whose default was True before 0.23.
+    assert app.pretty_exceptions_show_locals is False
 
 
 def test_a_port_out_of_range_is_refused():

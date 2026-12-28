@@ -58,6 +58,9 @@ app = typer.Typer(
     help="Read a tapio cluster and move a member through its management port.",
     add_completion=False,
     no_args_is_help=True,
+    # Typer before 0.23 prints local variables in the traceback of an unexpected
+    # error, and the token is one of them.
+    pretty_exceptions_show_locals=False,
 )
 
 
@@ -116,10 +119,17 @@ def _configure(
     ] = None,
     client_key: Annotated[
         str | None,
-        typer.Option(help="The client certificate's private key, if it is separate."),
+        typer.Option(
+            help="The client certificate's private key, if it is separate. "
+            "Needs --client-cert."
+        ),
     ] = None,
 ) -> None:
     """Read a tapio cluster and move a member through its management port."""
+    if client_key is not None and client_cert is None:
+        # A key alone cannot be presented, and it would not turn TLS on. The
+        # token would then cross the network in plaintext.
+        _give_up("--client-key needs --client-cert, the certificate it belongs to")
     ctx.obj = _Target(
         host=host,
         port=port,
