@@ -1,8 +1,10 @@
 """`ActorCell`: one actor, one task, one mailbox.
 
 The cell is the runtime object behind every ref. It owns the receive loop, the
-current behavior, the children, the watchers, the supervision decisions, and
-the termination sequence.
+current behavior, the children, the watchers, and the termination sequence.
+What to do about a failure is decided by the cell's
+[Supervisor][tapio.actor.supervisor.Supervisor], which asks the cell to carry
+the decision out.
 
 There is deliberately no `TaskGroup` here. In a group, one task raising
 cancels its siblings, which is the inverse of supervision: a child failing
@@ -15,7 +17,6 @@ the test suite asserts.
 
 import asyncio
 import itertools
-import random
 import secrets
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -46,11 +47,10 @@ from tapio.actor.mailbox import Envelope, Mailbox, MailboxConfig
 from tapio.actor.path import ActorPath
 from tapio.actor.receptionist import RECEPTIONIST_NAME, ReceptionistCommand
 from tapio.actor.ref import ActorRef
-from tapio.actor.restarts import RestartLog
 from tapio.actor.shutdown import CANCEL_GRACE
 from tapio.actor.signals import ChildFailed, PostStop, PreRestart, Signal, Terminated
 from tapio.actor.stash import StashBuffer
-from tapio.actor.supervision import Decision, SupervisorStrategy
+from tapio.actor.supervisor import Supervisor, SupervisorLayer
 from tapio.actor.timers import TimerScheduler, TimerTick
 from tapio.actor.watch import DeathWatch, Watcher, WatchTarget
 from tapio.dispatch.blocking import BlockingPool
@@ -123,33 +123,6 @@ _UID_BITS: Final = 63
 
 63 bits, so the uid stays a non-negative signed 64-bit integer for any peer
 that reads a path into one.
-"""
-
-_STOP = SupervisorStrategy.stop()
-"""What a failure nobody wrote a strategy for gets.
-
-Stop rather than restart: an actor that failed for a reason nobody anticipated
-is in a state nobody described, and restarting it on a loop turns one bug into
-a busy one.
-"""
-
-
-@dataclass(frozen=True, slots=True)
-class _Supervisor:
-    """One `supervise(...).on_failure(...)` layer, as the cell holds it."""
-
-    on: type[Exception] | tuple[type[Exception], ...]
-    """Which failures this layer governs."""
-
-    strategy: SupervisorStrategy
-    """What it decides about them."""
-
-
-_UNSUPERVISED = _Supervisor(on=Exception, strategy=_STOP)
-"""The layer a failure nobody wrote a strategy for falls back to.
-
-A layer rather than a bare strategy so that every failure has a key to be
-counted under, even though this one stops and so never records a restart.
 """
 
 
@@ -454,11 +427,7 @@ class ActorCell(Generic[T]):
         # `PostStop` in particular is where a held resource is released. It is
         # set whenever the actor becomes a real behavior and reset at restart.
         self._signalling: ReceivingBehavior[T] | None = None
-        self._supervisors: tuple[_Supervisor, ...] = ()
-        # Per supervisor, not per actor. Each layer brings its own limit,
-        # window and backoff, and they are separate budgets: one layer's
-        # failures must not spend, prune or count against another's.
-        self._restarts = RestartLog()
+        self._supervisor = Supervisor(self, runtime.dispatcher.now)
         self._mailbox = Mailbox(
             mailbox if mailbox is not None else runtime.settings.default_mailbox
         )
@@ -1150,7 +1119,7 @@ class ActorCell(Generic[T]):
             self._log.exception("failed while handling %s", type(signal).__name__)
 
     async def _on_failure(self, error: Exception) -> None:
-        """Turn a failure into a supervision decision and apply it."""
+        """Have a failure decided, unless there is no decision to take."""
         if self._parent is None:
             # A guardian. Nobody above it takes responsibility, by
             # construction, so the whole system comes down with the cause.
@@ -1163,69 +1132,22 @@ class ActorCell(Generic[T]):
             )
             return
 
-        supervisor = self._supervisor_for(error)
-        strategy = supervisor.strategy
-        match strategy.decision:
-            case Decision.RESUME:
-                self._log.warning(
-                    "resumed after a failure in %s",
-                    self._describe_current(),
-                    exc_info=error,
-                )
-            case Decision.RESTART:
-                await self._restart(error, supervisor)
-            case Decision.STOP:
-                self._log.error(
-                    "stopping after a failure in %s",
-                    self._describe_current(),
-                    exc_info=error,
-                )
-                await self._stop_self()
-            case Decision.ESCALATE:
-                await self._escalate(error)
+        await self._supervisor.decide(error)
 
-    def _supervisor_for(self, error: Exception) -> _Supervisor:
-        """Find the layer governing a failure, outermost wrapper first.
+    async def end_incarnation(self) -> None:
+        """Release everything that belongs to the incarnation that failed.
 
-        The layer rather than its strategy, because it is also the key a
-        restart is counted under. Two layers can decide the same thing and
-        still hold separate budgets.
+        This is the whole list, and a restart relies on it. Anything added to
+        the cell that belongs to a behavior rather than to the actor has to be
+        released here. What outlives a restart is what belongs to the actor:
+        the mailbox with both lanes, the adapters, the watches on anything that
+        is not a child, and the watchers.
         """
-        for supervisor in self._supervisors:
-            if isinstance(error, supervisor.on):
-                return supervisor
-        return _UNSUPERVISED
-
-    async def _restart(self, error: Exception, supervisor: _Supervisor) -> None:
-        """Rebuild this actor from the behavior it was spawned with.
-
-        Every part of this is a deliberate choice. Children are stopped, and
-        respawned by the setup that runs again. The mailbox survives with both
-        lanes intact. The failed message does not. Watchers are told nothing,
-        because the ref, the path and the uid are unchanged, and only the
-        incarnation behind them is new.
-        """
-        strategy = supervisor.strategy
-        if not self._restarts.record(
-            supervisor, strategy, self._runtime.dispatcher.now()
-        ):
-            self._log.error(
-                "restart limit of %d in %s is exhausted; stopping",
-                strategy.max_restarts,
-                strategy.window,
-                exc_info=error,
-            )
-            await self._stop_self()
-            return
-
-        self._log.warning(
-            "restarting after a failure in %s", self._describe_current(), exc_info=error
-        )
         await self._run_lifecycle_hook(PreRestart())
         # `PreRestart` was the failed incarnation's last signal. A stop that
-        # lands during the backoff below must not reach it as `PostStop` too,
-        # because a resource released in both handlers would be released
-        # twice. The handler is dropped here rather than after the backoff.
+        # lands during a backoff must not reach it as `PostStop` too, because
+        # a resource released in both handlers would be released twice. The
+        # handler is dropped here rather than after the backoff.
         self._signalling = None
         # Both belong to the incarnation that just failed. A tick scheduled by
         # it must not arrive at its replacement, and messages it put aside are
@@ -1240,30 +1162,22 @@ class ActorCell(Generic[T]):
         await self._stop_children(self._own_deadline())
         self._discard_child_signals()
 
-        if strategy.backoff is not None:
-            delay = strategy.backoff.delay(
-                self._restarts.count(supervisor),
-                jitter=random.random(),  # noqa: S311 - spreads restarts, not a secret
-            )
-            self._log.debug("backing off for %.3fs before restarting", delay)
-            if not await self._backoff(delay):
-                return
+    def begin_incarnation(self) -> bool:
+        """Build and install the behavior this actor was spawned with.
 
-        try:
-            behavior = self._construct(self._initial)
-        except (Exception, asyncio.CancelledError):
-            # A factory never awaits, so a `CancelledError` here is something
-            # it read, not this task being cancelled.
-            #
-            # The behavior itself cannot be rebuilt, so there is nothing to
-            # restart into. Failing the restart the same way twice is a loop,
-            # and stopping is the honest end of it.
-            self._log.exception("failed while restarting; stopping")
-            await self._stop_self()
-            return
+        Synchronous on purpose. A `CancelledError` out of it is then something
+        a factory read, and never this task being cancelled.
+
+        Returns:
+            `False` when what was built is `stopped()`, so there is no
+            incarnation to run.
+
+        Raises:
+            Exception: Whatever a factory raised.
+        """
+        behavior = self._construct(self._initial)
         self._install_behavior(behavior)
-        if directive_of(behavior) is Directive.STOPPED:
-            await self._stop_self()
+        return directive_of(behavior) is not Directive.STOPPED
 
     def _discard_child_signals(self) -> None:
         """Drop the queued signals about the children a restart just stopped.
@@ -1303,7 +1217,7 @@ class ActorCell(Generic[T]):
             and signal.ref.path.parent == self._path.with_uid(0)
         )
 
-    async def _backoff(self, seconds: float) -> bool:
+    async def wait_out(self, seconds: float) -> bool:
         """Wait out a backoff window, staying responsive to a stop.
 
         The cell stops taking user messages and its mailbox keeps filling. The
@@ -1337,16 +1251,14 @@ class ActorCell(Generic[T]):
             for signal in held:
                 self._mailbox.put_system(signal)
 
-    async def _escalate(self, error: Exception) -> None:
-        """Stop, and make this failure the parent's own."""
+    def fail_parent(self, error: Exception) -> None:
+        """Make this failure the parent's own."""
         # A note rather than a wrapper exception. The chain then reads in the
         # traceback of the original error, which is what anyone debugging this
         # wants, and nothing has to be unwrapped.
         error.add_note(f"escalated from {self._path}")
-        parent = self._parent
-        if parent is not None:
-            parent.child_failed(self._ref, error)
-        await self._stop_self()
+        if self._parent is not None:
+            self._parent.child_failed(self._ref, error)
 
     async def _fail_the_system(self, error: Exception) -> None:
         """End the system, because a failure reached a guardian.
@@ -1365,14 +1277,14 @@ class ActorCell(Generic[T]):
         )
         report = self._runtime.guardian_failure
         if report is None:
-            await self._stop_self()
+            await self.stop_self()
             return
         # The system stops this guardian, after the shutdown phases that need
         # the actors still running. Stopping here as well would take the whole
         # tree down before the first of them had run.
         report(self._path, error)
 
-    def _describe_current(self) -> str:
+    def describe_current(self) -> str:
         """Name the message being handled, for a log line about a failure."""
         return type(self._current).__name__ if self._current is not None else "a signal"
 
@@ -1402,7 +1314,7 @@ class ActorCell(Generic[T]):
             self._unhandled(envelope)
             return
         if directive is Directive.STOPPED:
-            await self._stop_self()
+            await self.stop_self()
             return
         self._install_behavior(behavior)
 
@@ -1418,7 +1330,7 @@ class ActorCell(Generic[T]):
         if isinstance(behavior, ReceivingBehavior):
             self._signalling = behavior
 
-    async def _stop_self(self) -> None:
+    async def stop_self(self) -> None:
         """Stop because this actor asked to, rather than because a parent did."""
         if self._terminating and not self._alive:
             return
@@ -1474,8 +1386,8 @@ class ActorCell(Generic[T]):
             self._abandon(children, timers)
             raise
         if constructed.supervision or not keep_supervisors:
-            self._supervisors = tuple(
-                _Supervisor(layer.on, layer.strategy)
+            self._supervisor.govern(
+                SupervisorLayer(layer.on, layer.strategy)
                 for layer in constructed.supervision
             )
         return constructed.behavior
