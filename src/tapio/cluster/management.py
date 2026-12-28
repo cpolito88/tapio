@@ -141,6 +141,7 @@ class ClusterManagement:
         listener: socket.socket,
         snapshot: Callable[[], Mapping[str, Any]],
         members: Callable[[], frozenset[str]],
+        removed: Callable[[], bool],
         daemon: ActorRef[ClusterMessage],
         dispatcher: Dispatcher,
         token: SecretStr | None,
@@ -159,6 +160,9 @@ class ClusterManagement:
             members: The addresses this node currently holds a live member
                 record for, read the same way and used to answer a leave or a
                 down for a member the node does not know with a `404`.
+            removed: Whether this node has itself been removed from the
+                cluster, read the same way. Its daemon has stopped then, so a
+                leave or a down is answered with a `409`.
             daemon: This node's cluster daemon, where a leave or a down is sent.
             dispatcher: The loop this system runs on, which the accept task and
                 every connection task are created through, so they are named
@@ -176,6 +180,7 @@ class ClusterManagement:
         self._listener = listener
         self._snapshot = snapshot
         self._members = members
+        self._removed = removed
         self._daemon = daemon
         self._dispatcher = dispatcher
         self._token = token
@@ -422,9 +427,11 @@ class ClusterManagement:
         daemon accepts, which is where an address that could never be dialled is
         refused: building the message validates it, so a mistyped address is a
         `400` here rather than a warning in the node's log and nothing else. A
-        member the node does not know is a `404`, so an operator that named the
-        wrong one hears it. Everything past that is a `202`: the node has been
-        asked, and the move travels as gossip.
+        node that has been removed from the cluster answers `409`, because its
+        daemon has stopped and nothing would carry the request out. A member
+        the node does not know is a `404`, so an operator that named the wrong
+        one hears it. Everything past that is a `202`: the node has been asked,
+        and the move travels as gossip.
         """
         address = _address_from(body)
         if address is None:
@@ -435,6 +442,11 @@ class ClusterManagement:
             )
         except ValidationError:
             return _HTTP_BAD_REQUEST, _error(f"{address!r} is not a dialable address")
+        if self._removed():
+            return _HTTP_CONFLICT, _error(
+                f"{self._address} is no longer a member of the cluster, so it "
+                "cannot act on it. Ask another node"
+            )
         if address not in self._member_addresses():
             return _HTTP_NOT_FOUND, _error(f"{address} is not a member here")
         self._daemon.tell(message)
@@ -601,5 +613,6 @@ _HTTP_UNAUTHORIZED: Final = (401, "Unauthorized")
 _HTTP_NOT_FOUND: Final = (404, "Not Found")
 _HTTP_METHOD_NOT_ALLOWED: Final = (405, "Method Not Allowed")
 _HTTP_REQUEST_TIMEOUT: Final = (408, "Request Timeout")
+_HTTP_CONFLICT: Final = (409, "Conflict")
 _HTTP_REQUEST_TOO_LARGE: Final = (413, "Content Too Large")
 _HTTP_SERVICE_UNAVAILABLE: Final = (503, "Service Unavailable")
