@@ -1505,7 +1505,10 @@ class ActorCell(Generic[T]):
                 self._timers.cancel(key)
 
     def _finish(self) -> None:
-        """Run the stop hook, release children, and mark this cell terminated.
+        """Release the children and the watchers, and mark this cell terminated.
+
+        `PostStop` is not run here. An actor that stops in the ordinary way has
+        had it by now, and one that was cancelled does not get it.
 
         Synchronous on purpose. It runs from the loop's `finally`, including
         while the task is being cancelled, and awaiting anything there could

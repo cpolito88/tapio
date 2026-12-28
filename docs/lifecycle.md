@@ -62,13 +62,18 @@ lane, which is drained ahead of ordinary traffic:
 
 | Signal | When |
 |---|---|
-| `PostStop` | after the last message, whatever stopped it |
+| `PostStop` | after the last message, unless the shutdown deadline passes first |
 | `PreRestart` | before a restart replaces the behavior |
 | `Terminated` | an actor this one watched has stopped |
 
 `PostStop` is where a resource an actor opened is closed when the actor stops.
 It runs whether the actor returned `stopped()`, a supervisor decided `stop`,
-or the system shut down.
+or the system shut down in time.
+
+An actor that is still in a handler when `shutdown_timeout` runs out is
+cancelled, and its `PostStop` does not run. A resource that has to be closed
+even then is closed in a [shutdown task](#stopping-the-tree) of the
+`close-resources` phase, or in a `finally` in the handler that uses it.
 
 A restart is not a stop. The failing incarnation gets `PreRestart` instead,
 and `PostStop` does not follow, even when a stop arrives while the restart is

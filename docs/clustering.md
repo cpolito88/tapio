@@ -429,6 +429,12 @@ which can be before the downed side has noticed, so two instances can overlap
 for up to the difference between the two sides' `down_after`. Set
 `terminate_on_down` or act on `when_downed` to end the downed process as well.
 
+A host starts the instance once. If the instance fails with no supervision, or
+returns `Behaviors.stopped()`, it is not started again, and the singleton runs
+nowhere until another node takes over. A warning in the log says so. Supervise
+the instance with `SupervisorStrategy.restart()`, and do not have it stop itself
+if you want to keep it.
+
 The instance is a fresh start wherever it runs, not a move of live state. What
 mattered on the old host does not cross to the new one, which is the honest
 shape of a thing that has to survive its host going away. If it owns state that

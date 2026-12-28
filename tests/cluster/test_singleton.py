@@ -9,6 +9,7 @@ or if the successor started beside a host that was still running it.
 """
 
 import asyncio
+import logging
 
 import pytest
 
@@ -22,7 +23,7 @@ from tapio import (
     SupervisorStrategy,
     register_message,
 )
-from tapio.actor import ActorContext, Signal
+from tapio.actor import ActorContext, ActorRef, Signal
 from tapio.actor.signals import PostStop
 from tapio.cluster import ClusterSingleton, KeepMajority
 from tapio.testkit import (
@@ -416,3 +417,67 @@ async def test_a_downed_host_lets_its_instance_go():
             host.faults.partition()
 
             await eventually(lambda: probe.running == {successor.address}, within=15.0)
+
+
+class End(Message):
+    """End the instance, one way or the other."""
+
+    fail: bool
+
+
+def ending(refs: list[ActorRef[End]]) -> Behavior[End]:
+    """An instance that ends when it is told to."""
+
+    def build(ctx: ActorContext[End]) -> Behavior[End]:
+        refs.append(ctx.self_ref)
+
+        async def on_message(message: End) -> Behavior[End]:
+            if message.fail:
+                raise RuntimeError("end me")
+            return Behaviors.stopped()
+
+        return Behaviors.receive_message(on_message, msg_type=End)
+
+    return Behaviors.setup(build)
+
+
+@pytest.mark.parametrize("fail", [True, False], ids=["fails", "stops"])
+async def test_an_instance_that_ends_by_itself_is_logged_and_not_replaced(
+    fail: bool, caplog: pytest.LogCaptureFixture
+):
+    refs: list[ActorRef[End]] = []
+    with assert_no_leaked_tasks():
+        async with cluster_of(1) as nodes:
+            await joined(nodes)
+            nodes[0].system.spawn(ClusterSingleton(ending(refs), name="c"), "singleton")
+            await eventually(lambda: len(refs) == 1)
+
+            with caplog.at_level(logging.WARNING, logger="tapio"):
+                refs[0].tell(End(fail=fail))
+                await eventually(lambda: "ended by itself" in caplog.text)
+
+            assert len(refs) == 1
+
+
+async def test_an_instance_ended_by_a_handoff_or_a_shutdown_is_not_warned_about(
+    caplog: pytest.LogCaptureFixture,
+):
+    probe = Probe()
+    with (
+        caplog.at_level(logging.WARNING, logger="tapio"),
+        assert_no_leaked_tasks(),
+    ):
+        async with cluster_of(2) as nodes:
+            await joined(nodes)
+            for node in nodes:
+                managed(probe, node)
+            await eventually(lambda: len(probe.running) == 1)
+            host = next(node for node in nodes if node.address in probe.running)
+
+            await host.cluster.leave()
+            await eventually(lambda: len(probe.starts) == 2, within=5.0)
+            await eventually(lambda: host.address not in probe.running)
+        # The second instance ended with its system.
+        assert probe.running == set()
+
+    assert "ended by itself" not in caplog.text
