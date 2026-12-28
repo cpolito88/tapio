@@ -45,7 +45,7 @@ from tapio.remote.codec import receive_frame
 from tapio.remote.context import use_context
 from tapio.remote.endpoint import RemoteEndpoint, open_listener
 from tapio.remote.registry import RefRegistry
-from tapio.remote.transport import address_host, server_ssl_context
+from tapio.remote.transport import address_host, is_every_interface, server_ssl_context
 from tapio.settings import RemoteSettings, TapioSettings
 from tapio.validation import normalize_msg_type
 
@@ -101,17 +101,19 @@ def _canonical_address(
 
     Raises:
         ValueError: If the host could not be dialled or read back from a ref.
-            The empty `bind_host`, which binds every interface, names no host
-            a peer could dial, so it needs a `canonical_host`.
+            A `bind_host` that means every interface, such as `0.0.0.0` or the
+            empty string, names no host a peer could dial, so it needs a
+            `canonical_host`. A `canonical_host` cannot be one of those.
     """
     if remote is None or listener is None:
         return Address(system=name)
     host = remote.canonical_host or remote.bind_host
-    if not host:
+    if is_every_interface(host):
+        setting = "canonical_host" if remote.canonical_host else "bind_host"
         msg = (
-            "remoting binds every interface (bind_host=''), which names no "
-            "host a peer could dial; set RemoteSettings(canonical_host=...) to "
-            "the host peers reach this system on"
+            f"{setting}={host!r} means every interface, which names no host a "
+            "peer could dial; set RemoteSettings(canonical_host=...) to the "
+            "host peers reach this system on"
         )
         raise ValueError(msg)
     return Address(
