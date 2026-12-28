@@ -24,6 +24,7 @@ from tapio.remote.transport import (
     close_server,
     connect,
     framed,
+    is_every_interface,
     is_link_frame,
     is_loopback,
     link_body,
@@ -270,6 +271,20 @@ def test_is_loopback_names_this_machine_and_nothing_else():
     assert not is_loopback("0.0.0.0")
     assert not is_loopback("")
     assert not is_loopback("db.internal")
+
+
+@pytest.mark.parametrize(
+    "host", ["", "0.0.0.0", "::", "[::]", "0:0:0:0:0:0:0:0", "0", "0x0", "0.0"]
+)
+def test_every_way_to_write_every_interface_is_recognised(host: str):
+    assert is_every_interface(host)
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "10.0.0.0", "::1", "[::1]", "localhost", "orders.svc", "1"]
+)
+def test_a_host_that_names_one_machine_is_not_every_interface(host: str):
+    assert not is_every_interface(host)
 
 
 def test_loopback_needs_no_secret():

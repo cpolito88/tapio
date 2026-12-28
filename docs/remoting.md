@@ -61,8 +61,9 @@ be secure.
 The canonical address is `canonical_host` when it is set and `bind_host`
 otherwise. An IPv6 literal is written in brackets in an address,
 `tapio://orders@[::1]:25520`, as it is in a URL, and either spelling works in
-the settings. `bind_host=""` listens on every interface and names no host a
-peer could dial, so it needs a `canonical_host`.
+the settings. `bind_host="0.0.0.0"` listens on every interface, and so do `"::"`
+and `""`. None of them names a host a peer could dial, so they need a
+`canonical_host`, and the system refuses to start without one.
 
 A ref that crosses a link is written down as its full address, and `resolve`
 turns that string back into a ref. `expect=` is how the caller says what it

@@ -52,6 +52,7 @@ __all__ = [
     "close_server",
     "connect",
     "framed",
+    "is_every_interface",
     "is_link_frame",
     "is_loopback",
     "link_body",
@@ -622,6 +623,27 @@ def is_loopback(host: str) -> bool:
         # A name that is not an address literal. It might resolve to loopback,
         # it might not. Guessing wrong leaves an open port, so it refuses to
         # guess.
+        return False
+
+
+def is_every_interface(host: str) -> bool:
+    """Whether a host stands for every interface rather than for one machine.
+
+    That is the empty string, `0.0.0.0` and `::`, however they are written. A
+    system can listen on such a host, but a peer cannot dial it.
+    """
+    if not host:
+        return True
+    bare = socket_host(host)
+    try:
+        return ipaddress.ip_address(bare).is_unspecified
+    except ValueError:
+        pass
+    try:
+        # A socket call also takes the short forms, such as `0`, that
+        # `ipaddress` refuses.
+        return not any(socket.inet_aton(bare))
+    except OSError:
         return False
 
 

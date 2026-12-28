@@ -124,7 +124,11 @@ class RemoteSettings(BaseSettings):
     cannot pick a port in advance still advertises a dialable address."""
 
     canonical_host: str | None = None
-    """The host peers dial. `bind_host` when omitted."""
+    """The host peers dial. `bind_host` when omitted.
+
+    Needed when `bind_host` means every interface, such as `0.0.0.0`, because
+    no peer can dial that. The system refuses to start without it.
+    """
 
     canonical_port: int | None = None
     """The port peers dial. `bind_port` when omitted."""

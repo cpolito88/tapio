@@ -1012,9 +1012,34 @@ async def test_two_systems_bound_to_ipv6_loopback_talk():
             await two.terminate()
 
 
-async def test_binding_every_interface_needs_a_canonical_host():
-    with pytest.raises(ValueError, match="canonical_host"):
-        ActorSystem("orders", remoting(bind_host="", secret="shh"))
+@pytest.mark.parametrize("host", ["", "0.0.0.0", "0"])
+async def test_binding_every_interface_needs_a_canonical_host(host: str):
+    with pytest.raises(ValueError, match=f"bind_host='{host}' means every"):
+        ActorSystem("orders", remoting(bind_host=host, secret="shh"))
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "[::]"])
+async def test_a_canonical_host_cannot_be_every_interface(host: str):
+    with pytest.raises(ValueError, match=r"canonical_host='.*' means every"):
+        ActorSystem("orders", remoting(canonical_host=host))
+
+
+async def test_a_system_bound_to_every_interface_is_reached_at_its_canonical_host():
+    with assert_no_leaked_tasks():
+        one = ActorSystem("alpha", remoting(secret="shh"))
+        two = ActorSystem(
+            "beta",
+            remoting(bind_host="0.0.0.0", canonical_host="127.0.0.1", secret="shh"),
+        )
+        try:
+            seen: list[int] = []
+            ticker = two.spawn(counting(seen), "ticker")
+            remote = await one.resolve(uri(two, ticker), expect=Tick)
+            remote.tell(Tick(n=1))
+            await eventually(lambda: seen == [1])
+        finally:
+            await one.terminate()
+            await two.terminate()
 
 
 async def test_a_ref_from_before_a_peer_restarted_reaches_nothing():
