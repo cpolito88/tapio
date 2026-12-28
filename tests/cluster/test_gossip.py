@@ -430,10 +430,7 @@ def test_leader_and_convergence_agree_with_asking_member_by_member(state: Gossip
     observers = frozenset(m.address for m in state.alive)
 
     def reachable(address: str) -> bool:
-        return all(
-            state.reachability.says(observer, address) is ReachabilityStatus.REACHABLE
-            for observer in observers
-        )
+        return state.reachability.is_reachable(address, observers)
 
     candidates = [
         m

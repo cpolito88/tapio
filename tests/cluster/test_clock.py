@@ -11,7 +11,7 @@ ALPHA, BETA, GAMMA = ADDRESSES
 
 
 def test_a_new_clock_has_seen_nothing():
-    assert VectorClock().counters == {}
+    assert VectorClock.empty().counters == {}
 
 
 def test_incrementing_moves_one_node_on_and_leaves_the_rest():

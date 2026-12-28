@@ -87,13 +87,41 @@ class Reachability(Message):
     records: tuple[ReachabilityRecord, ...] = ()
     """One record per observer and observed pair, in a canonical order."""
 
+    @classmethod
+    def empty(cls) -> "Reachability":
+        """Return the table in which everyone can hear everyone."""
+        return cls()
+
+    def is_reachable(
+        self, address: str, observers: frozenset[str] | None = None
+    ) -> bool:
+        """Whether every observer that has an opinion can hear this node.
+
+        One observer is enough to make a node unreachable, because a node that
+        half the cluster cannot hear is not a node the cluster can converge
+        with.
+
+        Args:
+            address: The node in question.
+            observers: The observers whose opinion still counts, or `None` to
+                count every observer. A caller passes the live members here so
+                that a record left by a member since downed no longer pins a
+                healthy node unreachable, which is a claim nobody living is
+                making and nobody can retract.
+
+        Returns:
+            Whether nobody who still counts reports it unreachable.
+        """
+        return all(
+            record.status is not ReachabilityStatus.UNREACHABLE
+            for record in self.records
+            if record.observed == address
+            and (observers is None or record.observer in observers)
+        )
+
     @property
     def unreachable(self) -> frozenset[str]:
-        """Every node that at least one observer currently cannot hear.
-
-        One observer is enough, because a node that half the cluster cannot
-        hear is not a node the cluster can converge with.
-        """
+        """Every node that at least one observer currently cannot hear."""
         return frozenset(
             record.observed
             for record in self.records
