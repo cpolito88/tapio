@@ -70,8 +70,8 @@ _MAX_BODY_BYTES: Final = 64 * 1024
 # and then sends nothing, or dribbles its bytes, is closed at this deadline
 # rather than parking a task for as long as it stays open. Over TLS it covers
 # the handshake as well, since the handshake runs inside the same task. It
-# bounds the write too, so a peer that stops reading cannot hold the response
-# half-sent.
+# bounds the write and the close too, so a peer that stops reading cannot hold
+# the response half-sent.
 _REQUEST_TIMEOUT: Final = 30.0
 
 # How many connections this port will hold at once. Each connection is already
@@ -338,16 +338,22 @@ class ClusterManagement:
                 writer.close()
             raise
         try:
-            if status is not None:
-                writer.write(_response(status, body))
-                async with asyncio.timeout(_REQUEST_TIMEOUT):
+            async with asyncio.timeout(_REQUEST_TIMEOUT):
+                if status is not None:
+                    writer.write(_response(status, body))
                     await writer.drain()
-        except (OSError, TimeoutError):
-            pass
-        finally:
-            with contextlib.suppress(OSError):
+                # Closing waits until the peer has taken what is still buffered,
+                # so the deadline has to cover it too.
                 writer.close()
                 await writer.wait_closed()
+        except OSError:
+            # The peer went away, or did not read the answer in time
+            # (`TimeoutError` is an `OSError`).
+            pass
+        finally:
+            # Drops whatever a peer that stopped reading left in the buffer. It
+            # does nothing to a connection that has already closed.
+            writer.transport.abort()
 
     async def _answer(
         self, reader: asyncio.StreamReader
@@ -563,7 +569,9 @@ def _address_from(body: bytes) -> str | None:
     """
     try:
         parsed = json.loads(body or b"{}")
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
+        # RecursionError is what deep nesting raises, and it is not a
+        # ValueError.
         return None
     if not isinstance(parsed, dict):
         return None

@@ -596,7 +596,8 @@ that authority, which authenticates the operator the way a token does. Mutual
 TLS is therefore the second way to satisfy the bind-beyond-loopback rule: a
 bearer token alone travels in a header, so a plaintext bind beyond loopback
 leaks it, while a token over TLS or a client certificate does not. The command
-presents its certificate with `--client-cert` and `--client-key`.
+presents its certificate with `--client-cert` and `--client-key`. It refuses
+`--client-key` without `--client-cert`, since a key alone does not turn TLS on.
 
 The certificate and key are loaded while the cluster is being constructed. A
 file that is missing or cannot be read makes `Cluster(...)` raise `OSError` and

@@ -17,7 +17,11 @@ from pydantic import ValidationError
 
 from tapio.actor import ActorSystem
 from tapio.cluster import Cluster, MemberStatus
-from tapio.cluster.management import _MAX_CONNECTIONS, verify_management_security
+from tapio.cluster.management import (
+    _MAX_CONNECTIONS,
+    _response,
+    verify_management_security,
+)
 from tapio.errors import ActorNameError, InsecureRemoteConfig
 from tapio.testkit import (
     IsolatedManagementSettings,
@@ -233,6 +237,54 @@ async def test_malformed_requests_answer_with_the_right_code():
             assert downing_self == 202
 
 
+async def test_a_deeply_nested_body_is_a_bad_request():
+    # Deep enough for `json` to raise RecursionError, and under the body limit.
+    body = b"[" * 60_000
+    with assert_no_leaked_tasks():
+        async with cluster_of(1, management=MANAGED) as nodes:
+            await _joined(nodes)
+
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", management_port(nodes[0])
+            )
+            writer.write(b"POST /down HTTP/1.1\r\n")
+            writer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            raw = await asyncio.wait_for(reader.read(), timeout=5.0)
+            writer.close()
+            await writer.wait_closed()
+
+    assert raw.startswith(b"HTTP/1.1 400 ")
+
+
+@pytest.mark.parametrize("tls", [False, True])
+async def test_an_answer_nobody_reads_is_dropped_at_the_deadline(
+    monkeypatch, mutual_tls_certs: TlsCerts, tls: bool
+):
+    # Larger than the socket buffers on both sides, so it cannot all be sent.
+    huge = _response((200, "OK"), b" " * 12_000_000)
+    monkeypatch.setattr("tapio.cluster.management._response", lambda *_: huge)
+    monkeypatch.setattr("tapio.cluster.management._REQUEST_TIMEOUT", 0.5)
+    settings = tls_managed(mutual_tls_certs) if tls else MANAGED
+    with assert_no_leaked_tasks():
+        async with cluster_of(1, management=settings) as nodes:
+            await _joined(nodes)
+            management = nodes[0].cluster._management
+            assert management is not None
+
+            _, writer = await asyncio.open_connection(
+                "127.0.0.1",
+                management_port(nodes[0]),
+                ssl=_client_context(mutual_tls_certs) if tls else None,
+            )
+            writer.transport.pause_reading()  # type: ignore[attr-defined]
+            try:
+                writer.write(b"GET /status HTTP/1.1\r\n\r\n")
+                await eventually(lambda: len(management._connections) == 1)
+                await eventually(lambda: not management._connections)
+            finally:
+                writer.transport.abort()
+
+
 async def test_a_stalled_request_is_timed_out_not_parked(monkeypatch):
     # A short deadline so the test does not wait the real one out. A client that
     # opens a connection and never ends its headers is answered 408 and closed,
@@ -307,6 +359,16 @@ async def test_the_port_refuses_connections_past_its_cap():
                         await writer.wait_closed()
 
 
+def _client_context(
+    certs: TlsCerts, *, client_certificate: bool = True
+) -> ssl.SSLContext:
+    """Build the TLS context an operator dials with, with or without a certificate."""
+    context = ssl.create_default_context(cafile=certs.ca)
+    if client_certificate:
+        context.load_cert_chain(certs.client_cert, certs.client_key)
+    return context
+
+
 async def _tls_status(
     port: int, certs: TlsCerts, *, client_certificate: bool = True
 ) -> int | None:
@@ -316,9 +378,7 @@ async def _tls_status(
         The status code, or `None` when the port closed the connection before
         it answered.
     """
-    context = ssl.create_default_context(cafile=certs.ca)
-    if client_certificate:
-        context.load_cert_chain(certs.client_cert, certs.client_key)
+    context = _client_context(certs, client_certificate=client_certificate)
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=context)
     except OSError:
