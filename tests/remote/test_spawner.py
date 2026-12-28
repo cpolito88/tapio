@@ -3,7 +3,7 @@
 import json
 import math
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ConfigDict, Field, computed_field, field_validator
@@ -528,6 +528,72 @@ async def test_a_named_actor_is_reachable_by_the_path_it_was_given(
     assert isinstance(reply, Spawned)
     assert reply.name == "picked"
     assert reply.ref.path.parent == ref.path.parent.child("spawner")
+
+
+async def test_a_reply_to_of_another_type_does_not_stop_the_spawner(
+    system: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    ref = system.spawn(offering("test-worker"), "spawner")
+    first = await ask_to_spawn(ref, "test-worker")
+    assert isinstance(first, Spawned)
+    idler = system.spawn(spawnable_idler(NoArgs()), "idler")
+
+    ref.tell(Spawn(factory="nope", reply_to=cast(ActorRef[SpawnReply], idler)))
+    second = await ask_to_spawn(ref, "test-worker")
+
+    assert isinstance(second, Spawned)
+    assert set(_children_of(system, "spawner")) == {
+        first.ref.path.name,
+        second.ref.path.name,
+    }
+    assert f"could not answer {idler.path}" in caplog.text
+
+
+async def test_a_reply_too_large_for_a_frame_does_not_stop_the_spawner(
+    caplog: pytest.LogCaptureFixture,
+):
+    # The refusal echoes the name, and each backslash is escaped twice on the
+    # way: once in the text and once in the JSON.
+    with assert_no_leaked_tasks():
+        async with two_nodes() as nodes:
+            here, there = nodes.alpha, nodes.beta
+            local = there.spawn(offering("test-worker"), "spawner")
+            remote = await here.resolve(uri(there, local), expect=Spawn)
+            first = await ask_to_spawn(remote, "test-worker")
+            assert isinstance(first, Spawned)
+
+            with pytest.raises(TimeoutError):
+                await remote.ask(
+                    lambda reply_to: Spawn(
+                        factory="test-worker",
+                        name="$" + "\\" * 1_500_000,
+                        reply_to=reply_to,
+                    ),
+                    expect=SpawnReply,
+                    timeout=timedelta(milliseconds=300),
+                )
+
+            await eventually(lambda: "could not answer" in caplog.text)
+            assert _children_of(there, "spawner") == (first.ref.path.name,)
+
+
+async def test_a_long_unknown_key_is_refused_and_cut_in_the_detail(
+    caplog: pytest.LogCaptureFixture,
+):
+    with assert_no_leaked_tasks():
+        async with two_nodes() as nodes:
+            here, there = nodes.alpha, nodes.beta
+            local = there.spawn(offering("test-worker"), "spawner")
+            remote = await here.resolve(uri(there, local), expect=Spawn)
+            key = "k" * 2_200_000
+
+            reply = await ask_to_spawn(remote, key)
+
+            assert isinstance(reply, SpawnFailed)
+            assert reply.reason == SpawnFailure.UNKNOWN_FACTORY
+            assert reply.factory == key
+            assert len(reply.detail) < 1000
+            assert len(caplog.text) < 10_000
 
 
 async def test_an_actor_spawned_on_a_peer_answers_on_the_ref_it_came_back_as():

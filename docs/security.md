@@ -106,6 +106,13 @@ default. **Use both for anything crossing a machine boundary.** The
 secret without TLS is only appropriate where the network itself is the
 boundary, such as a container network or a loopback interface.
 
+[TLSSettings][tapio.settings.TLSSettings] reads the `TAPIO_REMOTE_TLS_*`
+variables, and nothing reads them unless `tls` is set. So
+`RemoteSettings(tls=TLSSettings())` configures TLS from the environment.
+`RemoteSettings()` with one of those variables set raises, because the variable
+asks for TLS and the link would be plaintext. Pass `tls=None` if plaintext is
+what you want.
+
 The certificate and key are loaded while the system is being constructed. A
 file that is missing or cannot be read makes `ActorSystem(...)` raise `OSError`
 and release the port. It does not leave a port bound that never answers.

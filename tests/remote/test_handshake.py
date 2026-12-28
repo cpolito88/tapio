@@ -4,14 +4,17 @@ import asyncio
 import contextlib
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
 
 from tapio.actor import ActorSystem, DeadLetter
+from tapio.errors import HandshakeError
 from tapio.remote.address import Address
 from tapio.remote.codec import encode
+from tapio.remote.handshake import introduce
 from tapio.remote.protocol import PROTOCOL_VERSION
 from tapio.remote.transport import FrameLink, connect, framed
 from tapio.testkit import assert_no_leaked_tasks
@@ -566,3 +569,45 @@ async def test_a_release_that_is_not_one_cannot_forge_a_log_line(
     (line,) = [r.getMessage() for r in caplog.records if "which runs" in r.getMessage()]
     assert "\n" not in line
     assert len(line) < 250
+
+
+async def test_a_refused_release_cannot_forge_a_log_line(
+    beta: ActorSystem, caplog: pytest.LogCaptureFixture
+):
+    forged = "1.0\nCRITICAL forged\x1b[2J" + "x" * 1000
+    link = await dial(beta, protocol=99, version=forged, welcome=False)
+    try:
+        await eventually(lambda: "the peer runs tapio" in caplog.text)
+    finally:
+        await link.close()
+
+    (line,) = [r.getMessage() for r in caplog.records if "runs tapio" in r.getMessage()]
+    assert "\n" not in line
+    assert "\x1b" not in line
+    assert "x" * 100 not in line
+
+
+@pytest.mark.parametrize("superseded", [False, True])
+async def test_a_decline_cannot_forge_a_log_line(superseded: bool):
+    # Not proved by an HMAC, so anything on the path can write one.
+    here, there = socket.socketpair()
+    near = FrameLink(*await asyncio.open_connection(sock=here), max_frame_bytes=4096)
+    far = FrameLink(*await asyncio.open_connection(sock=there), max_frame_bytes=4096)
+    hello = {"link": "server-hello", "protocol": PROTOCOL_VERSION, "nonce": "0" * 32}
+    declined = {
+        "link": "declined",
+        "reason": "no\nCRITICAL forged\x1b[2J",
+        "superseded": superseded,
+    }
+    try:
+        for frame in (hello, declined):
+            await far.write_frame(framed(json.dumps(frame).encode()))
+        with pytest.raises(HandshakeError) as refused:
+            await introduce(near, address=GHOST, uid=1, secret=None, timeout=2.0)
+    finally:
+        await near.close()
+        await far.close()
+
+    assert "forged" in str(refused.value)
+    assert "\n" not in str(refused.value)
+    assert "\x1b" not in str(refused.value)

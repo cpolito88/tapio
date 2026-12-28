@@ -407,7 +407,14 @@ def spawner(offers: Iterable[str]) -> Behavior[Spawn]:
         raise BehaviorRegistrationError(msg)
 
     async def on_spawn(ctx: ActorContext[Spawn], message: Spawn) -> Behavior[Spawn]:
-        message.reply_to.tell(_answer(ctx, message, allowed))
+        answer = _answer(ctx, message, allowed)
+        try:
+            message.reply_to.tell(answer)
+        except Exception:  # a lost reply beats stopping the spawner
+            # `tell` raises about the message, and here the requester picked
+            # both halves of it: a `reply_to` that does not take a `SpawnReply`,
+            # or a request whose echo is too large for a frame.
+            ctx.log.exception("could not answer %s", message.reply_to.path)
         return Behaviors.same()
 
     return Behaviors.receive(on_spawn, msg_type=Spawn)
@@ -426,12 +433,16 @@ def _answer(
     key = message.factory
     factory = _BY_KEY.get(key)
     if factory is None:
-        ctx.log.warning("refusing to spawn %r: no factory has that key", key)
+        # Cut, because the key is whatever the requester sent. The reply carries
+        # it whole in `factory`, so repeating it in `detail` could only make the
+        # refusal too large to send.
+        shown = f"{key!r:.200}"
+        ctx.log.warning("refusing to spawn %s: no factory has that key", shown)
         return SpawnFailed(
             factory=key,
             reason=SpawnFailure.UNKNOWN_FACTORY,
             detail=(
-                f"no behavior is registered under {key!r} on {ctx.path.system}. "
+                f"no behavior is registered under {shown} on {ctx.path.system}. "
                 "Both nodes have to be running the same code: a key crosses the "
                 "wire and a behavior never does"
             ),

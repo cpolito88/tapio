@@ -346,9 +346,9 @@ async def introduce(
         # position on the connection, and that position can simply close it,
         # which ends the dial just the same.
         if declined.superseded:
-            msg = f"the peer is dialling this system too: {declined.reason}"
+            msg = f"the peer is dialling this system too: {declined.reason!r}"
             raise LinkSupersededError(msg)
-        msg = f"the peer refused this system: {declined.reason}"
+        msg = f"the peer refused this system: {declined.reason!r}"
         raise LinkDeclinedError(msg)
     welcome = _read(_Welcome, answer, "welcome")
     server = (welcome.system, welcome.address, welcome.uid, welcome.version)
@@ -438,7 +438,7 @@ def _check_protocol(protocol: int, version: str | None) -> None:
     """
     if protocol == PROTOCOL_VERSION:
         return
-    runs = f"the peer runs tapio {version}, " if version is not None else ""
+    runs = f"the peer runs tapio {version!r:.60}, " if version is not None else ""
     msg = (
         f"the peer speaks wire protocol {protocol} and this system speaks "
         f"{PROTOCOL_VERSION} ({runs}this system runs tapio {__version__}). "
